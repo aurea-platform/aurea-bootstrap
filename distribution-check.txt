@@ -1,0 +1,1 @@
+Aurea distribution connectivity check. Synthetic test content only.
