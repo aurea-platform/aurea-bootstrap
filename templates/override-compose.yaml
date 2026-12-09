@@ -1,0 +1,46 @@
+services:
+  aurea-keycloak:
+    volumes:
+      - ./mount/cacerts:/opt/java/openjdk/lib/security/cacerts
+    # extra_hosts:
+    #   - "postgres.example.local:10.0.0.10"
+
+  aurea-gateway:
+    volumes:
+      - ./mount/cacerts:/opt/java/openjdk/lib/security/cacerts
+
+  aurea-dashboards:
+    volumes:
+      - ./mount/cacerts:/opt/java/openjdk/lib/security/cacerts
+
+  aurea-admin:
+    volumes:
+      - ./mount/cacerts:/opt/java/openjdk/lib/security/cacerts
+
+  aurea-engine:
+    volumes:
+      - ./mount/cacerts:/etc/ssl/certs/java/cacerts
+      - ./mount/cacerts:/opt/java/openjdk/lib/security/cacerts
+
+  aurea-modeler:
+    volumes:
+      - ./mount/cacerts:/opt/java/openjdk/lib/security/cacerts
+
+  aurea-process-engine:
+    volumes:
+      - ./mount/cacerts:/opt/java/openjdk/lib/security/cacerts
+
+  # Example custom service.
+  # Uncomment and adjust if the installation needs an additional extension service.
+  # Note: after uncommenting this service, ./aurea doctor may warn that the override
+  # defines a service that does not exist in the base compose.yaml. This is expected
+  # for intentionally added custom services.
+  #
+  # custom-aurea-extension:
+  #   image: registry.example.com/custom-aurea-extension:latest
+  #   restart: unless-stopped
+  #   environment:
+  #     DATABASE_URL: ${CUSTOM_DATABASE_URL}
+  #     DATABASE_USERNAME: ${CUSTOM_DATABASE_USERNAME}
+  #     DATABASE_PASSWORD: ${CUSTOM_DATABASE_PASSWORD}
+  #     KEYCLOAK_SERVER_PATH: ${KEYCLOAK_SERVER_PATH}

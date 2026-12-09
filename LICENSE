@@ -1,0 +1,26 @@
+Aurea Bootstrap License
+
+Copyright (c) Tecna Sp. z o.o.
+
+Tecna grants you a non-exclusive, royalty-free license to use, copy and
+modify the deployment scripts, CLI, configuration templates, release
+metadata and user documentation supplied by Tecna for Aurea deployments
+solely to install, configure, operate, maintain and update authorized Aurea
+installations, including Aurea Community and installations for your customers.
+
+You may share these materials and your adaptations with your personnel,
+customers and authorized service providers for those installations, subject
+to this license. Keep this copyright and license notice in all copies and
+adaptations. Other redistribution or sublicensing requires Tecna's consent.
+
+This license does not restrict the rights granted under GitHub's Terms of
+Service to use public repository content through GitHub's functionality,
+including viewing and forking.
+
+The Aurea platform and its proprietary container images are licensed
+separately under the Aurea Terms of Service at https://aurea.software/terms/
+or an applicable individually agreed contract. Third-party components remain
+subject to their respective licenses.
+
+All other rights are reserved. Nothing in this license limits rights that
+cannot be restricted by applicable law.

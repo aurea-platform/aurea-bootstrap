@@ -1,0 +1,49 @@
+.idea
+# Default ignored files
+/shelf/
+/workspace.xml
+# Editor-based HTTP Client requests
+/httpRequests/
+# Datasource local storage ignored files
+/dataSources/
+/dataSources.local.xml
+
+
+# Modyfikowalne pliki w repo
+# Legacy local deploy config, may contain secrets
+.deploy-config
+.env
+.env.*.bak
+.env.tmp.*
+.aurea-initial-access.env
+# Local Aurea state, including logs, backups and restore snapshots
+/.aurea/
+/logs/
+/*.log
+/aurea-rls-provisioning.sql
+
+# Local Compose configuration (keep shipped templates and bundles tracked)
+/.override-compose.yaml
+/.override-compose.yml
+/compose.override.yaml
+/compose.override.yml
+/docker-compose.override.yaml
+/docker-compose.override.yml
+/override-compose.yaml
+/override-compose.yml
+/compose.yaml
+/compose.yml
+/.compose.yaml.tmp.*
+
+# Release management locales
+/current-release
+
+/data
+/mount
+
+# Python local artifacts
+/.venv/
+/venv/
+.pytest_cache/
+__pycache__/
+*.py[cod]

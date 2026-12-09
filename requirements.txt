@@ -1,0 +1,2 @@
+questionary>=2,<3
+rich>=13,<14

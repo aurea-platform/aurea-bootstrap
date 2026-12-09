@@ -1,0 +1,565 @@
+name: aurea
+
+# Limit per-container stdout/stderr logs; application log files use their own rotation.
+# json-file is also supported by Podman (as k8s-file). Only max-size is
+# portable: Podman does not support Docker's local driver or max-file option.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "20m"
+
+x-common: &common
+  restart: always
+  networks:
+    - aurea-cloud-network
+  logging: *logging
+
+x-otel: &otel
+  OTEL_SDK_DISABLED: ${OTEL_SDK_DISABLED:-false}
+  OTEL_TRACES_EXPORTER: ${OTEL_TRACES_EXPORTER:-none}
+  OTEL_METRICS_EXPORTER: ${OTEL_METRICS_EXPORTER:-none}
+  OTEL_LOGS_EXPORTER: ${OTEL_LOGS_EXPORTER:-none}
+  OTEL_PROPAGATORS: ${OTEL_PROPAGATORS:-tracecontext,baggage}
+  OTEL_EXPORTER_OTLP_PROTOCOL:
+  OTEL_EXPORTER_OTLP_ENDPOINT:
+  OTEL_TRACES_SAMPLER:
+  OTEL_TRACES_SAMPLER_ARG:
+  OTEL_RESOURCE_ATTRIBUTES: service.namespace=${PROJECT_NAME:-aurea},deployment.environment.name=${ENVIRONMENT:-dev}
+
+x-spring-healthcheck: &spring-healthcheck
+  healthcheck:
+    test: [ "CMD-SHELL", "wget -q -O - http://localhost:8080/actuator/health/readiness >/dev/null 2>&1 || exit 1" ]
+    interval: 30s
+    timeout: 10s
+    retries: 5
+    start_period: 120s
+
+services:
+  aurea-proxy:
+    <<: *common
+    image: ${AUREA_PROXY_IMAGE}
+    environment:
+      # Empty default means automatic discovery from the container's resolv.conf.
+      AUREA_PROXY_DNS_RESOLVER: ${AUREA_PROXY_DNS_RESOLVER:-}
+    healthcheck:
+      test: [ "CMD", "nginx", "-t" ]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
+    ports:
+      - ${AUREA_PROXY_HTTP_PORT:-8780}:80
+    volumes:
+      - type: bind
+        source: ./templates/nginx/aurea-proxy.conf
+        target: /etc/nginx/conf.d/default.conf
+        read_only: true
+        bind:
+          create_host_path: false
+          selinux: z
+      # Keep this script executable (0755): the image entrypoint skips non-executable .sh files.
+      - type: bind
+        source: ./templates/nginx/aurea-proxy-resolver.sh
+        target: /docker-entrypoint.d/15-aurea-proxy-resolver.sh
+        read_only: true
+        bind:
+          create_host_path: false
+          selinux: z
+    deploy:
+      resources:
+        limits:
+          cpus: '0.500'
+          memory: 128M
+        reservations:
+          cpus: '0.100'
+          memory: 32M
+
+  aurea-postgresql:
+    logging: *logging
+    image: ${AUREA_POSTGRESQL_IMAGE}
+    profiles: [ "database" ]
+    restart: unless-stopped
+    networks:
+      - aurea-cloud-network
+    environment:
+      POSTGRES_PASSWORD: ${AUREA_POSTGRESQL_ADMIN_PASSWORD:-aurea_postgresql_password_not_set}
+    volumes:
+      - aurea-postgresql-data:/var/lib/postgresql
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U postgres" ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  aurea-postgresql-client:
+    # Pulled explicitly by install/aurea pull; diagnostics must never fetch images.
+    pull_policy: never
+    logging: *logging
+    image: ${AUREA_POSTGRESQL_CLIENT_IMAGE}
+    profiles: [ "tools" ]
+    entrypoint: [ "psql" ]
+    environment:
+      PGSSLMODE: disable
+      PGSSLROOTCERT: ""
+    networks:
+      - aurea-cloud-network
+
+  aurea-rabbitmq:
+    <<: *common
+    image: ${AUREA_RABBITMQ_IMAGE}
+    hostname: aurea-rabbitmq
+    environment:
+      RABBITMQ_NODENAME: rabbit@aurea-rabbitmq
+      RABBITMQ_DEFAULT_USER: ${AUREA_RABBITMQ_USERNAME:-aurea}
+      RABBITMQ_DEFAULT_PASS: ${AUREA_RABBITMQ_PASSWORD:?AUREA_RABBITMQ_PASSWORD is required}
+      RABBITMQ_DEFAULT_VHOST: ${AUREA_RABBITMQ_VHOST:-aurea}
+    volumes:
+      - aurea-rabbitmq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: [ "CMD", "rabbitmq-diagnostics", "-q", "ping" ]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: '1.000'
+          memory: 512M
+        reservations:
+          cpus: '0.100'
+          memory: 128M
+
+  aurea-keycloak:
+    <<: *common
+    image: ${AUREA_KEYCLOAK_IMAGE}
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          bash -c 'exec 3<>/dev/tcp/127.0.0.1/9000; printf "GET /auth/health/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" >&3; grep -qE "^HTTP/[0-9.]+ 200" <&3'
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 180s
+    environment:
+      <<: *otel
+      KC_DB: postgres
+      KC_HOSTNAME: ${KEYCLOAK_SERVER_PATH}
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: true
+      KC_PROXY_HEADERS: xforwarded
+      KC_HTTP_ENABLED: true
+      KEYCLOAK_ADMIN: ${KEYCLOAK_ADMIN_USERNAME:-admin}
+      KEYCLOAK_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD}
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${KEYCLOAK_ADMIN_USERNAME:-admin}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD}
+      KC_DB_URL_HOST: ${KEYCLOAK_DATABASE_HOST}
+      KC_DB_URL_PORT: ${KEYCLOAK_DATABASE_PORT:-5432}
+      KC_DB_USERNAME: ${KEYCLOAK_DATABASE_USERNAME}
+      KC_DB_PASSWORD: ${KEYCLOAK_DATABASE_PASSWORD}
+      KC_DB_URL_DATABASE: ${KEYCLOAK_DATABASE_NAME}
+      KC_TRUSTSTORE_PATHS: /opt/keycloak/conf/truststores
+    volumes:
+      - aurea-keycloak-truststores:/opt/keycloak/conf/truststores:ro
+    deploy:
+      resources:
+        limits:
+          cpus: '2.000'
+          memory: 2048M
+        reservations:
+          cpus: '0.500'
+          memory: 512M
+    command: [ "-Dkeycloak.profile.feature.account_api=enabled", "-Dkeycloak.profile.feature.upload_scripts=enabled" ]
+
+  aurea-discovery:
+    <<: *common
+    image: ${AUREA_DISCOVERY_IMAGE}
+    healthcheck:
+      test: [ "CMD-SHELL", "wget -q -O - http://127.0.0.1:8761/actuator/health >/dev/null 2>&1 || exit 1" ]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    environment:
+      <<: *otel
+    deploy:
+      resources:
+        limits:
+          cpus: '0.500'
+          memory: 512M
+        reservations:
+          cpus: '0.100'
+          memory: 128M
+
+  aurea-gateway:
+    <<: *common
+    image: ${AUREA_GATEWAY_IMAGE}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: [ "CMD-SHELL", "wget -q -O - http://localhost:9999/actuator/health/readiness >/dev/null 2>&1 || exit 1" ]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    environment:
+      <<: *otel
+      KEYCLOAK_SERVER_PATH: ${KEYCLOAK_SERVER_PATH}
+      ENVIRONMENT: ${ENVIRONMENT}
+      PWA_NAME: ${PWA_NAME:-Aurea}
+    deploy:
+      resources:
+        limits:
+          cpus: '1.000'
+          memory: 512M
+        reservations:
+          cpus: '0.250'
+          memory: 128M
+
+  aurea-dashboards:
+    <<: [ *common, *spring-healthcheck ]
+    image: ${AUREA_DASHBOARDS_IMAGE}
+    environment:
+      <<: *otel
+      DATABASE_URL: ${DASHBOARDS_DATABASE_URL}
+      DATABASE_PASSWORD: ${DASHBOARDS_DATABASE_PASSWORD}
+      DATABASE_USERNAME: ${DASHBOARDS_DATABASE_USERNAME}
+      LIQUIBASE_PASSWORD: ${DASHBOARDS_LIQUIBASE_PASSWORD}
+      LIQUIBASE_USER: ${DASHBOARDS_LIQUIBASE_USER}
+      KEYCLOAK_CLIENT_SECRET: ${DASHBOARDS_CLIENT_SECRET}
+      AUREA_PUBLIC_URL: ${AUREA_PUBLIC_URL}
+      AUREA_MCP_ENABLED: ${AUREA_MCP_ENABLED:-true}
+      AUREA_FORM_VALIDATION_ENABLED: ${AUREA_FORM_VALIDATION_ENABLED:-true}
+      REPORT_MAX_NUMBER_RECORDS: ${DASHBOARDS_REPORT_MAX_NUMBER_RECORDS:-2000}
+      REPORT_PAGE_SIZE: ${DASHBOARDS_REPORT_PAGE_SIZE:-2000}
+      KEYCLOAK_SERVER_PATH: ${KEYCLOAK_SERVER_PATH}
+      PRESIGNED_SECRET: ${DASHBOARDS_PRESIGNED_SECRET}
+      CREDENTIALS_ENCRYPTION_KEY: ${DASHBOARDS_CREDENTIALS_ENCRYPTION_KEY}
+      RABBITMQ_PASSWORD: ${AUREA_RABBITMQ_PASSWORD}
+    deploy:
+      resources:
+        limits:
+          cpus: '2.000'
+          memory: 1024M
+        reservations:
+          cpus: '0.500'
+          memory: 512M
+    volumes:
+      - aurea-images-cache:/tmp/shared-images
+
+  aurea-dashboard-frontend:
+    <<: *common
+    image: ${AUREA_DASHBOARD_FRONTEND_IMAGE}
+    healthcheck:
+      test: [ "CMD-SHELL", "wget -q -O - http://127.0.0.1:8080/ >/dev/null 2>&1 || exit 1" ]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          cpus: '0.250'
+          memory: 64M
+        reservations:
+          cpus: '0.050'
+          memory: 32M
+
+  aurea-features:
+    <<: [ *common, *spring-healthcheck ]
+    image: ${AUREA_FEATURES_IMAGE}
+    profiles: ["bpmn"]
+    environment:
+      <<: *otel
+      DATABASE_URL: ${ENGINE_DATABASE_URL}
+      DATABASE_PASSWORD: ${FEATURES_DATABASE_PASSWORD}
+      DATABASE_USERNAME: ${FEATURES_DATABASE_USERNAME}
+      KEYCLOAK_CLIENT_SECRET: ${FEATURES_CLIENT_SECRET}
+      KEYCLOAK_SERVER_PATH: ${KEYCLOAK_SERVER_PATH}
+      RABBITMQ_USERNAME: ${AUREA_RABBITMQ_USERNAME:-aurea}
+      RABBITMQ_PASSWORD: ${AUREA_RABBITMQ_PASSWORD}
+      RABBITMQ_VHOST: ${AUREA_RABBITMQ_VHOST:-aurea}
+    deploy:
+      resources:
+        limits:
+          cpus: '1.000'
+          memory: 768M
+        reservations:
+          cpus: '0.250'
+          memory: 384M
+
+  aurea-admin:
+    <<: [ *common, *spring-healthcheck ]
+    image: ${AUREA_ADMIN_IMAGE}
+    environment:
+      <<: *otel
+      ADMIN_ENCRYPTION_KEY: ${ADMIN_ENCRYPTION_KEY:-}
+      # Optional pass-through for first migration; unset values must stay absent.
+      ENCRYPTION_SECRET:
+      ENCRYPTION_SALT:
+      ENCRYPTION_IV:
+      DATABASE_URL: ${ADMIN_DATABASE_URL}
+      DATABASE_PASSWORD: ${ADMIN_DATABASE_PASSWORD}
+      DATABASE_USERNAME: ${ADMIN_DATABASE_USERNAME}
+      LIQUIBASE_USER: ${ADMIN_LIQUIBASE_USER}
+      LIQUIBASE_PASSWORD: ${ADMIN_LIQUIBASE_PASSWORD}
+      KEYCLOAK_CLIENT_SECRET: ${ADMIN_CLIENT_SECRET}
+      KEYCLOAK_SERVER_PATH: ${KEYCLOAK_SERVER_PATH}
+      RABBITMQ_PASSWORD: ${AUREA_RABBITMQ_PASSWORD}
+      AUREA_PUBLIC_URL: ${AUREA_PUBLIC_URL}
+    volumes:
+      - aurea-keycloak-truststores:/aurea/mount/keycloak-truststores:rw
+    deploy:
+      resources:
+        limits:
+          cpus: '2.000'
+          memory: 1024M
+        reservations:
+          cpus: '0.500'
+          memory: 512M
+
+  aurea-release-manager:
+    <<: [ *common, *spring-healthcheck ]
+    image: ${AUREA_RELEASE_MANAGER_IMAGE}
+    working_dir: ${AUREA_BOOTSTRAP_ROOT:-/opt/aurea}
+    environment:
+      <<: *otel
+      KEYCLOAK_SERVER_PATH: ${KEYCLOAK_SERVER_PATH}
+      KEYCLOAK_REALM: ${KEYCLOAK_REALM:-aurea}
+      AUREA_BOOTSTRAP_ROOT: ${AUREA_BOOTSTRAP_ROOT:-/opt/aurea}
+      RABBITMQ_MANAGEMENT_URL: http://aurea-rabbitmq:15672
+      RABBITMQ_MANAGEMENT_USERNAME: ${AUREA_RABBITMQ_USERNAME:-aurea}
+      RABBITMQ_MANAGEMENT_PASSWORD: ${AUREA_RABBITMQ_PASSWORD}
+      RABBITMQ_MANAGEMENT_VHOST: ${AUREA_RABBITMQ_VHOST:-aurea}
+      MONITORING_INTERVAL: ${MONITORING_INTERVAL:-30s}
+      MONITORING_HISTORY_RETENTION: ${MONITORING_HISTORY_RETENTION:-30d}
+    volumes:
+      - type: bind
+        source: ${AUREA_BOOTSTRAP_ROOT:-/opt/aurea}
+        target: ${AUREA_BOOTSTRAP_ROOT:-/opt/aurea}
+        bind:
+          create_host_path: false
+          selinux: z
+      - type: bind
+        source: /var/run/docker.sock
+        target: /var/run/docker.sock
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /proc
+        target: /host/proc
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /sys
+        target: /host/sys
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /
+        target: /host/root
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: volume
+        source: aurea-release-manager-home
+        target: /home/javauser
+    group_add:
+      # Fallback keeps aurea-release-manager startable without DOCKER_GID; Docker operations may not work then.
+      - "${DOCKER_GID:-65534}"
+    deploy:
+      resources:
+        limits:
+          cpus: '1.000'
+          memory: 384M
+        reservations:
+          cpus: '0.100'
+          memory: 192M
+
+  aurea-mailpit:
+    <<: *common
+    image: ${AUREA_MAILPIT_IMAGE}
+    volumes:
+      - aurea-mailpit-data:/data
+    environment:
+      MP_MAX_MESSAGES: 5000
+      MP_DATABASE: /data/mailpit.db
+      MP_SMTP_AUTH_ACCEPT_ANY: 1
+      MP_SMTP_AUTH_ALLOW_INSECURE: 1
+      MP_WEBROOT: '/mailpit'
+    deploy:
+      resources:
+        limits:
+          cpus: '0.500'
+          memory: 256M
+        reservations:
+          cpus: '0.100'
+          memory: 64M
+
+  aurea-imgproxy:
+    <<: *common
+    image: ${AUREA_IMGPROXY_IMAGE}
+    healthcheck:
+      test: [ "CMD", "imgproxy", "health" ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    environment:
+      IMGPROXY_LOCAL_FILESYSTEM_ROOT: "/tmp/shared"
+      IMGPROXY_CACHE_CONTROL_PASSTHROUGH: true
+      IMGPROXY_USE_ETAG: true
+      IMGPROXY_USE_LAST_MODIFIED: true
+      IMGPROXY_CACHE_CONTROL: public, max-age=2592000
+      IMGPROXY_ERROR_CACHE_CONTROL: no-store, no-cache, must-revalidate
+      IMGPROXY_TIMEOUT: 10
+      IMGPROXY_KEEP_ALIVE_TIMEOUT: 10
+      IMGPROXY_WORKERS: 1
+      IMGPROXY_REQUESTS_QUEUE_SIZE: 32
+      MALLOC_ARENA_MAX: 2
+    volumes:
+      - aurea-images-cache:/tmp/shared
+    deploy:
+      resources:
+        limits:
+          cpus: '0.750'
+          memory: 256M
+        reservations:
+          cpus: '0.100'
+          memory: 64M
+
+  aurea-engine:
+    <<: *common
+    image: ${AUREA_ENGINE_IMAGE}
+    profiles: [ "bpmn" ]
+    healthcheck:
+      test: [ "CMD-SHELL", "wget -q -O - http://127.0.0.1:8080/aurea-engine-runner/rest/v1/health >/dev/null 2>&1 || exit 1" ]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 240s
+    environment:
+      <<: *otel
+      AUREA_ENGINE_DB_URL: ${ENGINE_DATABASE_URL}
+      AUREA_ENGINE_DB_USER: ${ENGINE_DATABASE_USERNAME}
+      AUREA_ENGINE_DB_PASSWORD: ${ENGINE_DATABASE_PASSWORD}
+      AUREA_ENGINE_UPGRADE_DB_USER: ${ENGINE_DATABASE_USERNAME}
+      AUREA_ENGINE_UPGRADE_DB_PASSWORD: ${ENGINE_DATABASE_PASSWORD}
+      RABBITMQ_HOST: aurea-rabbitmq
+      RABBITMQ_USERNAME: ${AUREA_RABBITMQ_USERNAME:-aurea}
+      RABBITMQ_PASSWORD: ${AUREA_RABBITMQ_PASSWORD:?AUREA_RABBITMQ_PASSWORD is required}
+      RABBITMQ_VHOST: ${AUREA_RABBITMQ_VHOST:-aurea}
+      KEYCLOAK_CLIENT_ID: ${ENGINE_CLIENT_ID}
+      KEYCLOAK_CLIENT_SECRET: ${ENGINE_CLIENT_SECRET}
+      AUREA_ADMIN_BASE_URL: "http://aurea-admin:8080"
+      CREDENTIALS_GRANTS_MASTER_KEY_BASE64: ${AUREA_ENGINE_CREDENTIALS_GRANTS_MASTER_KEY_BASE64:-}
+      CREDENTIALS_GRANTS_MASTER_KEY_ID: ${AUREA_ENGINE_CREDENTIALS_GRANTS_MASTER_KEY_ID:-engine-key-v1}
+      CREDENTIALS_GRANTS_CONNECT_TIMEOUT_MS: ${AUREA_ENGINE_CREDENTIALS_GRANTS_CONNECT_TIMEOUT_MS:-5000}
+      CREDENTIALS_GRANTS_RESPONSE_TIMEOUT_MS: ${AUREA_ENGINE_CREDENTIALS_GRANTS_RESPONSE_TIMEOUT_MS:-10000}
+      CREDENTIALS_GRANTS_MAX_RESPONSE_BYTES: ${AUREA_ENGINE_CREDENTIALS_GRANTS_MAX_RESPONSE_BYTES:-65536}
+      ENVIRONMENT: ${ENVIRONMENT}
+    deploy:
+      resources:
+        limits:
+          cpus: '2.000'
+          memory: 2048M
+        reservations:
+          cpus: '0.500'
+          memory: 512M
+
+  aurea-modeler-frontend:
+    <<: *common
+    image: ${AUREA_MODELER_FRONTEND_IMAGE}
+    profiles: [ "bpmn" ]
+    healthcheck:
+      test: [ "CMD-SHELL", "wget -q -O - http://127.0.0.1:80/modeler/ >/dev/null 2>&1 || exit 1" ]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          cpus: '0.250'
+          memory: 64M
+        reservations:
+          cpus: '0.050'
+          memory: 32M
+
+  aurea-modeler:
+    <<: [ *common, *spring-healthcheck ]
+    image: ${AUREA_MODELER_IMAGE}
+    profiles: [ "bpmn" ]
+    environment:
+      <<: *otel
+      MODELER_ENCRYPTION_KEY: ${MODELER_ENCRYPTION_KEY:-}
+      MODELER_GIT_ENCRYPTION_KEY:
+      DATABASE_URL: ${MODELER_DATABASE_URL}
+      DATABASE_PASSWORD: ${MODELER_DATABASE_PASSWORD}
+      DATABASE_USERNAME: ${MODELER_DATABASE_USERNAME}
+      LIQUIBASE_USER: ${MODELER_LIQUIBASE_USER}
+      LIQUIBASE_PASSWORD: ${MODELER_LIQUIBASE_PASSWORD}
+      KEYCLOAK_SERVER_PATH: ${KEYCLOAK_SERVER_PATH}
+      KEYCLOAK_CLIENT_SECRET: ${MODELER_CLIENT_SECRET}
+      RABBITMQ_PASSWORD: ${AUREA_RABBITMQ_PASSWORD}
+    deploy:
+      resources:
+        limits:
+          cpus: '1.000'
+          memory: 768M
+        reservations:
+          cpus: '0.250'
+          memory: 384M
+
+  aurea-process-engine:
+    <<: *common
+    image: ${AUREA_PROCESS_ENGINE_IMAGE}
+    profiles: [ "bpmn" ]
+    depends_on:
+      aurea-engine:
+        condition: service_healthy
+    healthcheck:
+      test: [ "CMD-SHELL", "wget -q -O - http://127.0.0.1:8080/actuator/health >/dev/null 2>&1 || exit 1" ]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    environment:
+      <<: *otel
+      DATABASE_URL: ${ENGINE_DATABASE_URL}
+      DATABASE_PASSWORD: ${ENGINE_RUNTIME_DATABASE_PASSWORD}
+      DATABASE_USERNAME: ${ENGINE_RUNTIME_DATABASE_USERNAME}
+      AUREA_PROJECT_DATABASE_MIGRATION_USERNAME: ${ENGINE_PROJECT_MIGRATION_USERNAME:-}
+      AUREA_PROJECT_DATABASE_MIGRATION_PASSWORD: ${ENGINE_PROJECT_MIGRATION_PASSWORD:-}
+      AUREA_FEATURES_DATABASE_USERNAME: ${FEATURES_DATABASE_USERNAME:-features}
+      CREDENTIALS_GRANTS_MASTER_KEY_BASE64: ${AUREA_ENGINE_CREDENTIALS_GRANTS_MASTER_KEY_BASE64:-}
+      CREDENTIALS_GRANTS_MASTER_KEY_ID: ${AUREA_ENGINE_CREDENTIALS_GRANTS_MASTER_KEY_ID:-engine-key-v1}
+      CREDENTIALS_GRANTS_ENGINE_CLIENT_ID: ${ENGINE_CLIENT_ID}
+      KEYCLOAK_CLIENT_SECRET: ${TASKS_CLIENT_SECRET}
+      KEYCLOAK_SERVER_PATH: ${KEYCLOAK_SERVER_PATH}
+      AUREA_PUBLIC_URL: ${AUREA_PUBLIC_URL}
+      AUREA_MCP_ENABLED: ${AUREA_MCP_ENABLED:-true}
+      AUREA_FORM_VALIDATION_ENABLED: ${AUREA_FORM_VALIDATION_ENABLED:-true}
+    deploy:
+      resources:
+        limits:
+          cpus: '2.000'
+          memory: 1024M
+        reservations:
+          cpus: '0.250'
+          memory: 256M
+
+networks:
+  aurea-cloud-network:
+    driver: bridge
+
+volumes:
+  aurea-postgresql-data:
+  aurea-release-manager-home:
+  aurea-images-cache:
+  aurea-mailpit-data:
+  aurea-rabbitmq-data:
+  aurea-keycloak-truststores:
