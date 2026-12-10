@@ -23,8 +23,8 @@ class DockerDiagnosticIncomplete(DockerImageError):
     """The check could not finish; this is not evidence that an image is missing."""
 
 
-MANIFEST_TIMEOUT_SECONDS = 10
-IMAGE_CHECK_BUDGET_SECONDS = 60
+MANIFEST_TIMEOUT_SECONDS = 30
+IMAGE_CHECK_BUDGET_SECONDS = 300
 
 
 # These services are invoked explicitly by run_psql/configure_keycloak, so their
@@ -53,17 +53,21 @@ def classify_docker_error(output: str, returncode: int = 1) -> str | None:
     return None
 
 
+def _docker_config_path() -> Path:
+    return Path(os.environ.get("DOCKER_CONFIG") or str(Path.home() / ".docker")) / "config.json"
+
+
 def docker_auth_context() -> list[str]:
     home = os.environ.get("HOME", str(Path.home()))
-    directory = Path(os.environ.get("DOCKER_CONFIG") or str(Path(home) / ".docker"))
+    config_path = _docker_config_path()
     uid = os.geteuid()
     try:
         username = pwd.getpwuid(uid).pw_name
     except KeyError:
         username = getpass.getuser()
-    details = [f"System user: {username} (uid={uid})", f"HOME: {home}", f"Docker config: {directory / 'config.json'}"]
+    details = [f"System user: {username} (uid={uid})", f"HOME: {home}", f"Docker config: {config_path}"]
     try:
-        config = json.loads((directory / "config.json").read_text())
+        config = json.loads(config_path.read_text())
         helpers = set((config.get("credHelpers") or {}).values())
         if config.get("credsStore"):
             helpers.add(config["credsStore"])
@@ -129,15 +133,57 @@ def required_images(repo_root: Path) -> dict[str, str]:
     return images
 
 
+def _manifest_inspector() -> tuple[list[str] | None, bool]:
+    """Return the Skopeo command prefix and whether Docker must be tried first."""
+    if not shutil.which("skopeo"):
+        return None, True
+    command = ["skopeo", "inspect", "--raw"]
+    # Preserve native Podman authentication unless an explicit Docker config
+    # was selected, as in the existing single-OCI-manifest fallback.
+    if not os.environ.get("DOCKER_CONFIG"):
+        # Podman 4.x can report "docker version" when invoked via a symlink.
+        docker_path = shutil.which("docker")
+        if docker_path and Path(docker_path).resolve().name in ("podman", "podman-remote"):
+            return command, False
+        try:
+            version = subprocess.run(["docker", "--version"], text=True,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            return command, True
+        if version.returncode:
+            return command, True
+        if "podman" in (version.stdout + version.stderr).lower():
+            return command, False
+
+    # Pin Docker's auth file even if absent (Skopeo treats it as empty), so
+    # REGISTRY_AUTH_FILE or implicit Podman auth files cannot override Docker.
+    config_path = _docker_config_path()
+    command.extend(["--authfile", str(config_path)])
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        config = {}
+    except (OSError, ValueError):
+        return command, True
+    # Preserve Docker's configured or automatically selected credential helper.
+    if not isinstance(config, dict) or config.get("credsStore") or config.get("credHelpers"):
+        return command, True
+    if not config.get("auths") and any(shutil.which("docker-credential-" + helper)
+                                       for helper in ("pass", "secretservice")):
+        return command, True
+    return command, False
+
+
 def check_required_images(repo_root: Path, *, refresh: bool = False) -> None:
-    """Check manifests only, using Docker's auth/config/helpers (including GitLab
-    bearer-token challenges). No layers are downloaded and no pull is permitted.
+    """Check registry manifests only, preferably through Skopeo's raw OCI API.
+    No layers are downloaded and no pull is permitted.
     An existing cache may be accepted unless fresh registry verification is requested.
     """
     from .cli_ui import report_step_message
     secrets = secret_values(parse_env_file(repo_root / ".env")) if (repo_root / ".env").exists() else []
     images = required_images(repo_root)
     ordered = [images["aurea-postgresql-client"], *images.values()]
+    skopeo, docker_first = _manifest_inspector()
     deadline = time.monotonic() + IMAGE_CHECK_BUDGET_SECONDS
     for image in dict.fromkeys(ordered):
         remaining = deadline - time.monotonic()
@@ -149,15 +195,16 @@ def check_required_images(repo_root: Path, *, refresh: bool = False) -> None:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise DockerDiagnosticIncomplete(f"Image metadata diagnostic budget exhausted; image is unverified: {image}")
+        command = ["docker", "manifest", "inspect", image] if docker_first else [*skopeo, f"docker://{image}"]
         try:
-            result = _run(["docker", "manifest", "inspect", image], repo_root, min(remaining, MANIFEST_TIMEOUT_SECONDS))
+            result = _run(command, repo_root, min(remaining, MANIFEST_TIMEOUT_SECONDS))
         except DockerDiagnosticIncomplete as exc:
             raise DockerDiagnosticIncomplete(f"Manifest check for {image} is unverified. {exc}") from exc
         # Podman 5.4's Docker CLI emulation treats a single OCI image as a
         # manifest list. Retry metadata discovery, not a pull or a cache check:
         # neither would preserve refresh=True's registry/auth verification.
-        if result.returncode and "Treating single images as manifest lists is not implemented" in (result.stderr + result.stdout):
-            if not shutil.which("skopeo"):
+        if docker_first and result.returncode and "Treating single images as manifest lists is not implemented" in (result.stderr + result.stdout):
+            if skopeo is None:
                 raise DockerDiagnosticIncomplete(
                     f"Podman cannot inspect the single OCI manifest for {image}. "
                     "Install skopeo (for example: dnf install skopeo or apt install skopeo), "
@@ -166,13 +213,7 @@ def check_required_images(repo_root: Path, *, refresh: bool = False) -> None:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise DockerDiagnosticIncomplete(f"Image metadata diagnostic budget exhausted; image is unverified: {image}")
-            command = ["skopeo", "inspect", "--raw"]
-            # Honor the same explicit Docker config as the original command.
-            # Otherwise retain containers/image's native Podman auth lookup
-            # (including REGISTRY_AUTH_FILE and the Docker config fallback).
-            if os.environ.get("DOCKER_CONFIG"):
-                command.extend(["--authfile", str(Path(os.environ["DOCKER_CONFIG"]) / "config.json")])
-            command.append(f"docker://{image}")
+            command = [*skopeo, f"docker://{image}"]
             try:
                 result = _run(command, repo_root, min(remaining, MANIFEST_TIMEOUT_SECONDS))
             except DockerDiagnosticIncomplete as exc:
