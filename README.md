@@ -2,6 +2,8 @@
 
 Repository responsible for deployment structure, release metadata, deployment channels and operational scripts for Aurea environments.
 
+[Aurea website](https://aurea.software/) · [Installation](https://get.aurea.software/) · [Documentation](https://docs.aurea.software/) · [Community](https://github.com/orgs/aurea-platform/discussions)
+
 ## License
 
 The bootstrap materials are provided under the [Aurea Bootstrap License](LICENSE),
