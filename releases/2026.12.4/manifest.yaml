@@ -1,0 +1,8 @@
+schema_version: 1
+release: 2026.12.4
+released_at: '2026-12-20T18:57:56Z'
+source_mode: latest-green-builds
+compose_bundle: v5
+notes:
+  pl: notes_pl.md
+  en: notes_en.md
