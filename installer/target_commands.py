@@ -7,7 +7,10 @@ from pathlib import Path
 
 from .env_file import parse_env_file
 from .process import REPO_ROOT
-from .targets import TargetMetadata, load_target_metadata, target_display_path, target_requires_runtime_artifacts
+from .targets import (
+    BUNDLE_SERVICES, RELEASE_VERSION, check_update_path, ensure_target_is_deployable, upgrade_instructions,
+    load_target_metadata, runtime_artifacts, target_display_path, unsupported_bundle_message, version_key,
+)
 
 
 def show_target(target: str | None = None, repo_root: Path = REPO_ROOT) -> int:
@@ -26,15 +29,15 @@ def show_target(target: str | None = None, repo_root: Path = REPO_ROOT) -> int:
     images_display = "n/a"
     notes_pl_display = str(target_dir / metadata.notes_pl) if metadata.notes_pl else "n/a"
     notes_en_display = str(target_dir / metadata.notes_en) if metadata.notes_en else "n/a"
-    if target_requires_runtime_artifacts(metadata):
-        artifacts = ensure_runtime_artifacts(metadata, target_dir, repo_root)
+    if metadata.can_deploy:
+        artifacts = runtime_artifacts(metadata, target_dir, repo_root)
         if artifacts is None:
             return 1
         bundle_compose_display = str(artifacts[0])
         images_display = str(artifacts[1])
 
     print(f"Target details: {target_display_path(metadata)}")
-    print(f"  deployable:        {metadata.deployable}")
+    print(f"  deployable:        {str(metadata.can_deploy).lower()}")
     print(f"  schema_version:    {metadata.schema_version or 'unknown'}")
     if metadata.timestamp:
         label = "updated_at" if metadata.kind == "channel" else "released_at"
@@ -47,9 +50,11 @@ def show_target(target: str | None = None, repo_root: Path = REPO_ROOT) -> int:
     print(f"  bundle_compose:    {bundle_compose_display}")
     print(f"  notes_pl:          {notes_pl_display}")
     print(f"  notes_en:          {notes_en_display}")
-    if target_requires_runtime_artifacts(metadata) and (repo_root / "compose.yaml").exists():
+    if metadata.can_deploy and (repo_root / "compose.yaml").exists():
         print(f"  compose_yaml:      {repo_root / 'compose.yaml'}")
     print(f"  profiles:          {profiles}")
+    if metadata.bundle and metadata.bundle not in BUNDLE_SERVICES:
+        print(unsupported_bundle_message(metadata.bundle, metadata.name if metadata.kind == "release" else ""))
     return 0
 
 
@@ -64,9 +69,7 @@ def use_target(target: str, repo_root: Path = REPO_ROOT) -> int:
     if not _require_file(manifest_file, f"Missing manifest file: {manifest_file}"):
         return 1
     metadata = load_target_metadata(manifest_file)
-    if not ensure_target_is_deployable(metadata):
-        return 1
-    artifacts = ensure_runtime_artifacts(metadata, target_dir, repo_root)
+    artifacts = runtime_artifacts(metadata, target_dir, repo_root)
     if artifacts is None:
         return 1
     bundle_compose_file, images_file = artifacts
@@ -80,6 +83,7 @@ def use_target(target: str, repo_root: Path = REPO_ROOT) -> int:
         print("Local .env has not been created yet; run aurea init to complete configuration.")
     else:
         print("Running services were not changed.")
+        check_update_path(repo_root, metadata, advisory=True)
     return 0
 
 
@@ -94,16 +98,13 @@ def refresh_target(repo_root: Path = REPO_ROOT) -> int:
         return 1
     target_dir = current_target.resolve()
     manifest_file = target_dir / "manifest.yaml"
-    images_file = target_dir / "images.env"
     if not _require_file(manifest_file, f"Missing active target manifest: {manifest_file}"):
         return 1
     metadata = load_target_metadata(manifest_file)
-    if not ensure_target_is_deployable(metadata):
-        return 1
-    artifacts = ensure_runtime_artifacts(metadata, target_dir, repo_root)
+    artifacts = runtime_artifacts(metadata, target_dir, repo_root)
     if artifacts is None:
         return 1
-    render_compose_file(artifacts[0], images_file, repo_root / "compose.yaml")
+    render_compose_file(*artifacts, repo_root / "compose.yaml")
 
     print(f"Active target refreshed: {target_display_path(metadata)}")
     return 0
@@ -114,25 +115,33 @@ def use_latest_release(repo_root: Path = REPO_ROOT) -> int:
     if not releases_dir.is_dir():
         print("Error: releases/ directory does not exist.")
         return 1
-    latest_version = ""
-    for release_dir in sorted([p for p in releases_dir.iterdir() if p.is_dir() and re.match(r"^[0-9]{4}\.[0-9]{2}\.[0-9]+$", p.name)], key=lambda p: _version_key(p.name)):
+    releases = (p for p in releases_dir.iterdir() if p.is_dir() and RELEASE_VERSION.fullmatch(p.name))
+    latest = None
+    for release_dir in sorted(releases, key=lambda p: version_key(p.name), reverse=True):
         manifest_file = release_dir / "manifest.yaml"
         if not manifest_file.is_file():
             continue
-        if load_target_metadata(manifest_file).deployable == "true":
-            latest_version = release_dir.name
-    if not latest_version:
-        print("Error: No deployable release directories found in releases/.")
-        return 1
-    print(f"Latest release: releases/{latest_version}")
-    return use_target(f"releases/{latest_version}", repo_root)
+        metadata = load_target_metadata(manifest_file)
+        latest = latest or metadata
+        if metadata.can_deploy:
+            print(f"Latest release: releases/{release_dir.name}")
+            return use_target(f"releases/{release_dir.name}", repo_root)
+    print("Error: No deployable release directories found in releases/.")
+    if latest:
+        ensure_target_is_deployable(latest)
+    return 1
 
 
 def resolve_target_relpath(target: str, repo_root: Path = REPO_ROOT) -> Path | None:
+    version = target.removeprefix("releases/")
+    release_path = repo_root / "releases" / version
+    channel_path = repo_root / "channels" / target
+    if RELEASE_VERSION.fullmatch(version) and not release_path.is_dir() and not channel_path.is_dir():
+        print(f"Error: Release '{version}' is absent from this distribution.")
+        print(upgrade_instructions(version))
+        return None
     if target.startswith("releases/") or target.startswith("channels/"):
         return Path(target)
-    release_path = repo_root / "releases" / target
-    channel_path = repo_root / "channels" / target
     if release_path.is_dir() and channel_path.is_dir():
         print(f"Error: Target name '{target}' is ambiguous. Use releases/{target} or channels/{target} explicitly.")
         return None
@@ -160,33 +169,14 @@ def resolve_target_dir(target: str, repo_root: Path = REPO_ROOT) -> Path | None:
     return target_dir.resolve()
 
 
-def ensure_target_is_deployable(metadata: TargetMetadata) -> bool:
-    if metadata.kind == "release" and metadata.deployable != "true":
-        print(f"Error: Release '{metadata.name}' is marked as deployable: false and cannot be activated on environment.")
-        print("See https://docs.aurea.software/release-notes/upgrade-notes for historical upgrade instructions.")
-        return False
-    return True
-
-
-def ensure_runtime_artifacts(metadata: TargetMetadata, target_dir: Path, repo_root: Path) -> tuple[Path, Path] | None:
-    images_file = target_dir / "images.env"
-    if not target_requires_runtime_artifacts(metadata):
-        return repo_root / "compose-bundles" / (metadata.bundle or "") / "compose.yaml", images_file
-    if not _require_file(images_file, f"Missing images file: {images_file}"):
-        return None
-    if not metadata.bundle:
-        print(f"Error: Missing compose_bundle in {target_dir / 'manifest.yaml'}")
-        return None
-    bundle_compose_file = repo_root / "compose-bundles" / metadata.bundle / "compose.yaml"
-    if not _require_file(bundle_compose_file, f"Compose bundle file not found: {bundle_compose_file}"):
-        return None
-    return bundle_compose_file, images_file
-
-
 def render_compose_body(template_file: Path, images_file: Path) -> str:
     env_values = parse_env_file(images_file)
     pattern = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)((?::[-+?])[^}]*)?\}")
     text = template_file.read_text(encoding="utf-8")
+    # Older v5 inventories share the template but lack the optional model services.
+    for profile in ("ocr", "llm"):
+        if f"AUREA_{profile.upper()}_IMAGE" not in env_values:
+            text = re.sub(rf"(?m)^  aurea-{profile}:\n(?:    .*\n|\n)*", "", text)
     return pattern.sub(lambda match: env_values.get(match.group(1), match.group(0)), text)
 
 
@@ -211,10 +201,6 @@ def _replace_symlink(path: Path, relpath: Path) -> None:
     elif path.is_dir():
         shutil.rmtree(path)
     path.symlink_to(relpath, target_is_directory=True)
-
-
-def _version_key(version: str) -> tuple[int, ...]:
-    return tuple(int(part) for part in version.split("."))
 
 
 def _require_file(path: Path, message: str) -> bool:

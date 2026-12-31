@@ -110,6 +110,38 @@ def _run(command: list[str], repo_root: Path, timeout: float = 20) -> subprocess
         raise DockerImageError(f"Docker command could not complete: {exc}") from exc
 
 
+def compose_container_images(repo_root: Path, services: tuple[str, ...]) -> dict[str, list[str]]:
+    """Return creation-time image references for all replicas, including stopped ones."""
+    images: dict[str, list[str]] = {name: [] for name in services}
+    # Let Compose resolve the project, including local overrides of its name.
+    ps = _run(["docker", "compose", "ps", "--all", "--quiet", *services], repo_root)
+    if ps.returncode:
+        raise DockerImageError("Cannot list Compose containers.")
+    ids = ps.stdout.split()
+    if not ids:
+        return images
+    result = _run(["docker", "inspect", "--", *ids], repo_root)
+    if result.returncode:
+        raise DockerImageError("Cannot inspect Compose containers.")
+    # Inspect also contains secrets. Keep only the service name and image.
+    try:
+        containers = json.loads(result.stdout)
+        if not isinstance(containers, list) or len(containers) != len(ids):
+            raise DockerImageError("Incomplete container inspection.")
+        for container in containers:
+            config = container["Config"]
+            labels = config.get("Labels") or {}
+            if str(labels.get("com.docker.compose.oneoff", "")).lower() == "true":
+                continue
+            service = labels.get("com.docker.compose.service")
+            image = config.get("Image")
+            if service in images:
+                images[service].append(image if isinstance(image, str) else "")
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise DockerImageError("Cannot read Compose container metadata.") from None
+    return images
+
+
 def required_images(repo_root: Path) -> dict[str, str]:
     # Render all profiles for discovery only. Keep the caller's active profiles
     # unchanged and filter runtime images below; this never starts tools services.

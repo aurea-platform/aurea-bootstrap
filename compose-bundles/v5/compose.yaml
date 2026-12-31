@@ -217,11 +217,69 @@ services:
           cpus: '0.250'
           memory: 128M
 
+  aurea-ocr:
+    <<: *common
+    image: ${AUREA_OCR_IMAGE}
+    profiles: [ "ocr" ]
+    healthcheck:
+      test: [ "CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8080/health', timeout=3).close()" ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    deploy:
+      resources:
+        limits:
+          cpus: '2.000'
+          memory: 1536M
+
+  aurea-llm:
+    <<: *common
+    image: ${AUREA_LLM_IMAGE}
+    profiles: [ "llm" ]
+    volumes:
+      - aurea-llm-models:/models
+    entrypoint: [ "/bin/sh", "-ec" ]
+    command:
+      - |
+        cd /models
+        model=Qwen3-4B-Instruct-2507-Q4_K_M.gguf
+        check_model() {
+          echo "3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597  $$1" | sha256sum -c -
+        }
+        if [ -f "$$model" ]; then
+          check_model "$$model"
+        else
+          curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 -o qwen.part \
+            https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/a06e946bb6b655725eafa393f4a9745d460374c9/$$model
+          check_model qwen.part
+          mv qwen.part "$$model"
+        fi
+        # This image resolves libllama-server-impl.so from its working directory.
+        cd /app
+        exec /app/llama-server -m "/models/$$model" --alias qwen3-4b-instruct-2507 \
+          --host 0.0.0.0 --port 8080 -ngl 0 -t 4 -tb 4 -c 4096 -np 1 --no-repack --cache-ram 0 \
+          --no-context-shift --offline --no-ui --no-slots --no-mmproj --jinja --reasoning off --sleep-idle-seconds 300
+    healthcheck:
+      test: [ "CMD", "curl", "-fsS", "http://127.0.0.1:8080/health" ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 180s
+    deploy:
+      resources:
+        limits:
+          cpus: '4.000'
+          memory: 4G
+
   aurea-dashboards:
     <<: [ *common, *spring-healthcheck ]
     image: ${AUREA_DASHBOARDS_IMAGE}
     environment:
       <<: *otel
+      AUREA_OCR_ENDPOINT: ${AUREA_OCR_ENDPOINT:-}
+      AUREA_LLM_ENDPOINT: ${AUREA_LLM_ENDPOINT:-}
+      AUREA_LLM_MODEL: ${AUREA_LLM_MODEL:-qwen3-4b-instruct-2507}
       DATABASE_URL: ${DASHBOARDS_DATABASE_URL}
       DATABASE_PASSWORD: ${DASHBOARDS_DATABASE_PASSWORD}
       DATABASE_USERNAME: ${DASHBOARDS_DATABASE_USERNAME}
@@ -560,6 +618,7 @@ volumes:
   aurea-postgresql-data:
   aurea-release-manager-home:
   aurea-images-cache:
+  aurea-llm-models:
   aurea-mailpit-data:
   aurea-rabbitmq-data:
   aurea-keycloak-truststores:

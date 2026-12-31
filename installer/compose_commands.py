@@ -9,8 +9,10 @@ from pathlib import Path
 from typing import Sequence
 
 from .env_file import parse_env_file
+from .init_env import LOCAL_ENDPOINTS
+from .postgres_config import parse_compose_profiles
 from .process import REPO_ROOT
-from .targets import load_active_target, target_display_path, is_shared_engine_bundle
+from .targets import BUNDLE_SERVICES, load_active_target, target_display_path
 
 
 RELEASE_MANAGER_SERVICE = "aurea-release-manager"
@@ -21,15 +23,14 @@ SERVICE_COMPOSE_NAMES = {
     "discovery": "aurea-discovery",
     "gateway": "aurea-gateway",
     "dashboards": "aurea-dashboards",
+    "ocr": "aurea-ocr",
+    "llm": "aurea-llm",
     "dashboard_frontend": "aurea-dashboard-frontend",
-    "features": "aurea-features",
     "admin": "aurea-admin",
     "mailpit": "aurea-mailpit",
     "imgproxy": "aurea-imgproxy",
-    "engine": "aurea-engine",
     "modeler_frontend": "aurea-modeler-frontend",
     "modeler_backend": "aurea-modeler",
-    "process_engine": "aurea-process-engine",
     "release_manager": "aurea-release-manager",
     "proxy": "aurea-proxy",
     "postgresql": "aurea-postgresql",
@@ -60,10 +61,9 @@ def run_up(
         return 1
     _load_compose_profiles(REPO_ROOT)
     _configure_plain_output(plain_output)
-    selected_services = _expand_services(services)
-    if is_shared_engine_bundle(getattr(target, "bundle", "")) and not _validate_features_database_config(
-        features_requested="aurea-features" in selected_services,
-    ):
+    selected_services = _expand_services(services, target.bundle)
+    runtime = BUNDLE_SERVICES[target.bundle]
+    if not _validate_features_database_config(runtime, features_requested=runtime["features"] in selected_services):
         return 1
 
     excluded = set()
@@ -96,7 +96,7 @@ def run_up(
         if local_only:
             raise ValueError("Cannot pull during local-only startup")
         exit_code = _pull_images(selected_services, plain_output=plain_output, verbose=verbose,
-                                 include_client=is_shared_engine_bundle(getattr(target, "bundle", "")) and not services)
+                                 include_client=not services)
         if exit_code != 0:
             return exit_code
 
@@ -136,30 +136,29 @@ def run_pull(
         return 1
     _load_compose_profiles(REPO_ROOT)
     _configure_plain_output(plain_output)
-    selected_services = _expand_services(services)
+    selected_services = _expand_services(services, target.bundle)
     print(f"Pulling Aurea target: {target_display_path(target)}")
     _print_profiles()
     return _pull_images(selected_services, plain_output=plain_output, verbose=verbose, safe_progress=safe_progress,
-                        include_client=getattr(target, "bundle", "") in {"v4", "v5"} and not services)
+                        include_client=not services)
 
 
 def run_install_services(*, verbose: bool = True, features_only: bool = False) -> int:
     target = load_active_target(REPO_ROOT)
     if target is None:
         return 1
-    if not is_shared_engine_bundle(getattr(target, "bundle", "")):
-        return 0 if features_only else run_up(pull=True, verbose=verbose, install_start=True)
     _load_compose_profiles(REPO_ROOT)
     services = _compose_services(verbose=verbose)
     if isinstance(services, int):
         return services
-    selected = [name for name in services if (name == "aurea-features") == features_only]
+    features = BUNDLE_SERVICES[target.bundle]["features"]
+    selected = [name for name in services if (name == features) == features_only]
     if not selected:
         return 0
     return run_up(pull=True, services=selected, verbose=verbose, install_start=True)
 
 
-def _validate_features_database_config(*, features_requested: bool = False) -> bool:
+def _validate_features_database_config(runtime: dict[str, str], *, features_requested: bool = False) -> bool:
     values = parse_env_file(REPO_ROOT / ".env")
     command = ["docker", "compose", "--profile", "*"]
     result = subprocess.run([*command, "config", "--format", "json"], cwd=REPO_ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -168,14 +167,14 @@ def _validate_features_database_config(*, features_requested: bool = False) -> b
         return False
     try:
         services = json.loads(result.stdout)["services"]
-        features = services["aurea-features"]
+        features = services[runtime["features"]]
         profiles = features.get("profiles", [])
-        active_profiles = {p.strip() for p in values.get("COMPOSE_PROFILES", "").split(",") if p.strip()}
+        active_profiles = parse_compose_profiles(values.get("COMPOSE_PROFILES", ""))
         if profiles and not features_requested and not any(p in active_profiles for p in profiles):
             return True
 
         environment = features.get("environment", {})
-        engine = services["aurea-engine"]["environment"]
+        engine = services[runtime["engine"]]["environment"]
         compatible = (
             not any(name.startswith(("LIQUIBASE_", "SPRING_LIQUIBASE_")) for name in environment)
             and bool(values.get("ENGINE_DATABASE_URL"))
@@ -205,7 +204,7 @@ def run_down(args: Sequence[str] = (), *, verbose: bool = True) -> int:
 
     print(f"Stopping Aurea target: {target_display_path(target)}")
     _print_profiles()
-    return _run_compose(["down", *_expand_service_arguments(down_args)], verbose=verbose)
+    return _run_compose(["down", *_expand_service_arguments(down_args, target.bundle)], verbose=verbose)
 
 
 def run_status(args: Sequence[str] = (), *, verbose: bool = True) -> int:
@@ -231,10 +230,11 @@ def run_logs(service: str, *, lines: int | None = None, follow: bool = False, ve
         return 1
     _load_compose_profiles(REPO_ROOT)
 
-    compose_service = SERVICE_COMPOSE_NAMES.get(service)
+    aliases = SERVICE_COMPOSE_NAMES | BUNDLE_SERVICES[target.bundle]
+    compose_service = aliases.get(service)
     if compose_service is None:
         print(f"Unknown service '{service}'.")
-        print("Available services: " + ", ".join(SERVICE_COMPOSE_NAMES))
+        print("Available services: " + ", ".join(aliases))
         return 1
     if lines is not None and lines <= 0:
         print("The number of log lines must be greater than zero.")
@@ -249,25 +249,24 @@ def run_logs(service: str, *, lines: int | None = None, follow: bool = False, ve
     return _run_compose(args, verbose=verbose)
 
 
-def _expand_services(services: Sequence[str]) -> list[str]:
+def _expand_services(services: Sequence[str], bundle: str) -> list[str]:
+    aliases = SERVICE_COMPOSE_NAMES | BUNDLE_SERVICES[bundle]
     expanded: list[str] = []
     for service in services:
-        names = SERVICE_GROUPS.get(service)
-        if names is None:
-            names = (SERVICE_COMPOSE_NAMES.get(service, service),)
+        names = SERVICE_GROUPS.get(service, (aliases.get(service, service),))
         for name in names:
             if name not in expanded:
                 expanded.append(name)
     return expanded
 
 
-def _expand_service_arguments(args: Sequence[str]) -> list[str]:
+def _expand_service_arguments(args: Sequence[str], bundle: str) -> list[str]:
     expanded: list[str] = []
     for argument in args:
         if argument.startswith("-"):
             expanded.append(argument)
             continue
-        expanded.extend(name for name in _expand_services([argument]) if name not in expanded)
+        expanded.extend(name for name in _expand_services([argument], bundle) if name not in expanded)
     return expanded
 
 
@@ -392,7 +391,14 @@ def _run(command: Sequence[str], *, verbose: bool) -> int:
 
 def _load_compose_profiles(repo_root: Path) -> None:
     env_path = repo_root / ".env"
-    profiles = parse_env_file(env_path).get("COMPOSE_PROFILES", "") if env_path.is_file() else ""
+    values = parse_env_file(env_path) if env_path.is_file() else {}
+    profiles = values.get("COMPOSE_PROFILES", "")
+    # Also support enabling just the profile on an existing installation without rewriting .env.
+    for profile in parse_compose_profiles(profiles):
+        if profile in LOCAL_ENDPOINTS:
+            key = f"AUREA_{profile.upper()}_ENDPOINT"
+            if not (os.getenv(key) or values.get(key)):
+                os.environ[key] = LOCAL_ENDPOINTS[profile]
     if profiles:
         os.environ["COMPOSE_PROFILES"] = profiles
     else:

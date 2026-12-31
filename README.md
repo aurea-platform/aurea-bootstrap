@@ -29,6 +29,8 @@ This repository is the source of truth for how a given Aurea target is assembled
 
 ## Runtime compatibility
 
+This checkout supports **Compose bundle v5** for every release and channel that uses it. The first numbered v5 release is `2026.10.1`. For v4 and earlier, use the historical Bootstrap Git tag available in your distribution. Read [Upgrading historical installations](docs/aurea-cli.md#upgrading-historical-installations) before changing an existing installation.
+
 The installer and operational commands support Docker Engine + Docker Compose and Podman through its Docker-compatible CLI/API and Compose integration, including Podman 5.4.0. See the [CLI guide](docs/aurea-cli.md) for runtime-specific prerequisites and compatibility details.
 
 ## Local CLI
@@ -69,7 +71,7 @@ queries and metadata checks are allowed; a temporary diagnostic client may use
 only an already cached image, without starting dependencies or changing persistent
 data. These requirements also apply to all helpers and fallback paths.
 
-On shared-database targets (Compose bundle v5 with BPMN), Features uses a separate restricted login in the Engine database. Administrative provisioning grants inherited `pg_read_all_data`: automatic reads of current/future tables, views and sequences, without writes or bypassing RLS. The role is cluster-wide and also covers other databases where the login has `CONNECT`. Precise platform API/outbox grants remain separate, after Engine migrations. For existing installations, run `aurea db grant-features`, then `aurea doctor`; missing membership is granted only by maintenance/DBA, never Engine owner, without resetting passwords. See the CLI guide for DBA SQL and scope details.
+With BPMN enabled, Features uses a separate restricted login in the Engine database. Administrative provisioning grants inherited `pg_read_all_data`: automatic reads of current/future tables, views and sequences, without writes or bypassing RLS. The role is cluster-wide and also covers other databases where the login has `CONNECT`. Precise platform API/outbox grants remain separate, after Engine migrations. For existing installations, run `aurea db grant-features`, then `aurea doctor`; missing membership is granted only by maintenance/DBA, never Engine owner, without resetting passwords. See the CLI guide for DBA SQL and scope details.
 
 Dynamic features may separately receive explicit application-table DML and sequence grants. Bootstrap preserves and accepts these grants; the default read role does not provide them. Administrative/DDL restrictions and the ban on `pg_write_all_data` membership still apply.
 
@@ -188,7 +190,7 @@ channels/<name>/images.env
 
 This file is the **lock file for image references** used by the target.
 
-Image references are specific to the selected distribution and target. Numbered releases pin image versions, including independently versioned infrastructure and Release Manager. Floating channels may use moving tags. Compose bundle v5 takes image references exclusively from the selected `images.env`.
+Image references are specific to the selected distribution and target. Current numbered releases pin image versions, including independently versioned infrastructure and Release Manager. Earlier v5 releases retain their original inventories, which can include floating infrastructure tags. Targets that include local OCR pin its image in `images.env`. No image setting is needed in `.env`.
 
 Example:
 
@@ -241,8 +243,6 @@ Current structure:
 
 ```text
 compose-bundles/
-  v4/
-    compose.yaml
   v5/
     compose.yaml
 ```
@@ -329,13 +329,17 @@ Compose Profiles are used to enable optional parts of the platform.
 
 - services without `profiles` belong to **core**
 - services with `profiles: ["bpmn"]` belong to **bpmn**
+- the **ocr** profile starts [local document recognition](docs/aurea-cli.md#document-recognition) for Dashboards, independently of BPMN. It is off by default.
+- the **llm** profile starts a [local language model](docs/aurea-cli.md#local-language-model) for optional field suggestions. It is off by default. The first start downloads 2.5 GB of model weights.
 
 Examples:
 
 - no `COMPOSE_PROFILES` → core only
 - `COMPOSE_PROFILES=bpmn` → core + bpmn
+- `COMPOSE_PROFILES=database,bpmn,ocr` → core + managed PostgreSQL + BPMN + OCR
+- `COMPOSE_PROFILES=database,ocr,llm` → core + managed PostgreSQL + OCR + local language model
 
-The available Compose bundles and deployable releases depend on the distribution catalog. Releases marked `deployable: false` cannot be selected for deployment. To upgrade older installations, follow [Upgrade Notes](https://docs.aurea.software/release-notes/upgrade-notes).
+`aurea target show <version>` reports whether this installer can use the release. Historical manifests remain readable even when the bundle has been retired. `aurea target use-latest` skips those releases and releases marked `deployable: false`. Public distributions contain only their published releases and may omit historical tags and channels.
 
 Profiles are read from local `.env`.
 
@@ -355,6 +359,8 @@ Use the `aurea` command for target selection and runtime operations.
 Replace `<version>` with a release available in `releases/`. If the distribution provides a channel, it can also be selected by name or by its `channels/<name>` path.
 
 Target selection validates that the target directory, `manifest.yaml`, `images.env`, and referenced `compose_bundle` exist.
+
+Bootstrap and Release Manager share the check for [required intermediate releases](docs/aurea-cli.md#required-intermediate-releases). `current-release` selects the target. When a check is needed, Bootstrap reads the image tags of existing Admin, Gateway and Discovery containers. The list of required releases is currently empty.
 
 ```bash
 ./aurea up

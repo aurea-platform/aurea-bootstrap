@@ -11,7 +11,7 @@ from .env_validate import validate_env_files
 from .postgres_bootstrap import POSTGRES_CLIENT_SERVICE
 from .process import REPO_ROOT
 from .target_commands import render_compose_body
-from .targets import load_active_target
+from .targets import check_update_path, load_active_target
 from .update_progress import update_progress
 
 
@@ -28,15 +28,12 @@ def _services(root, *args):
 
 
 def _target_services(root: Path):
-    target = load_active_target(root)
-    if target is None:
-        raise PreparationError("Select a deployable target and run aurea target refresh.")
     _load_compose_profiles(root)
     services = _services(root)
     for name, service in services.items():
         if not service.get("image"):
             raise PreparationError(f"{name} has no image reference; apply cannot build images.")
-    return target, services
+    return services
 
 
 def _image_selection(root, services):
@@ -59,7 +56,10 @@ def _local_image(root, image, platform):
 
 
 def target_fingerprint(root: Path = REPO_ROOT) -> str:
-    target, services = _target_services(root)
+    target = load_active_target(root)
+    if target is None:
+        raise PreparationError("Cannot fingerprint an inactive or unsupported target.")
+    services = _target_services(root)
     # Full pull also prepares the tools image even when it is not started.
     client = _services(root, "--profile", "*")[POSTGRES_CLIENT_SERVICE]
     services = {**services, POSTGRES_CLIENT_SERVICE: client}
@@ -83,8 +83,8 @@ def print_fingerprint(root: Path = REPO_ROOT) -> int:
         return 1
 
 
-def _check_local_target(root, excluded):
-    target, services = _target_services(root)
+def _check_local_target(root, target, excluded):
+    services = _target_services(root)
     # Older generated definitions lack readiness probes. Ignore only the generated
     # header (its source paths can differ between the host and Release Manager).
     body = render_compose_body(root / "compose-bundles" / target.bundle / "compose.yaml",
@@ -111,6 +111,9 @@ def apply_target(*, exclude_release_manager: bool, exclude_proxy: bool, wait_tim
                 print("Error: --wait-timeout must be a positive number of seconds.")
                 return 1
             print("Validating target environment and local images...", flush=True)
+            target = load_active_target(root)
+            if target is None or not check_update_path(root, target):
+                return 1
             validation = validate_env_files(root / ".env", root / "compose.yaml")
             if not validation.ok:
                 for issue in validation.validation_errors:
@@ -121,7 +124,7 @@ def apply_target(*, exclude_release_manager: bool, exclude_proxy: bool, wait_tim
             excluded = {name for name, skip in [(RELEASE_MANAGER_SERVICE, exclude_release_manager),
                                                  (PROXY_SERVICE, exclude_proxy)] if skip}
             try:
-                _check_local_target(root, excluded)
+                _check_local_target(root, target, excluded)
             except PreparationError as exc:
                 print(f"Error: {exc}")
                 return 1

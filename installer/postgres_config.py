@@ -2,12 +2,11 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from pathlib import Path
-from .process import REPO_ROOT
-from .targets import shared_features_target
 
 
 DATABASE_SERVICES = ["admin", "dashboards", "engine", "features", "keycloak", "modeler"]
+OWNED_DATABASE_SERVICES = [service for service in DATABASE_SERVICES if service != "features"]
+JDBC_URL_SERVICES = [service for service in OWNED_DATABASE_SERVICES if service != "keycloak"]
 RLS_DATABASE_SERVICES = ("admin", "dashboards", "modeler")
 MANAGED_POSTGRES_SERVICE = "aurea-postgresql"
 JDBC_POSTGRESQL = re.compile(r"^jdbc:postgresql://([^/:?]+)(?::([0-9]+))?/([^?]+)(?:\?.*)?$")
@@ -72,6 +71,14 @@ def parse_compose_profiles(value: str) -> set[str]:
     return {profile.strip() for profile in value.split(",") if profile.strip()}
 
 
+def bpmn_enabled(values: dict[str, str]) -> bool:
+    return "bpmn" in parse_compose_profiles(values.get("COMPOSE_PROFILES", ""))
+
+
+def database_url_variable(prefix: str) -> str:
+    return "ENGINE_DATABASE_URL" if prefix == "FEATURES" else f"{prefix}_DATABASE_URL"
+
+
 def has_compose_managed_postgres(env_values: dict[str, str]) -> bool:
     return "database" in parse_compose_profiles(env_values.get("COMPOSE_PROFILES", ""))
 
@@ -130,16 +137,17 @@ def keycloak_connection_from_env(env_values: dict[str, str]) -> ServiceDatabaseC
 
 
 def service_connections_from_env(
-    env_values: dict[str, str], services: list[str] | None = None, repo_root: Path = REPO_ROOT
+    env_values: dict[str, str], services: list[str] | None = None
 ) -> list[ServiceDatabaseConnection]:
     connections = [keycloak_connection_from_env(env_values)]
     selected_services = DATABASE_SERVICES if services is None else services
-    for service in [service for service in selected_services if service != "keycloak"]:
-        prefix = service.upper()
-        if service == "features" and (not shared_features_target(repo_root) or "bpmn" not in parse_compose_profiles(env_values.get("COMPOSE_PROFILES", ""))):
+    for service in selected_services:
+        if service == "keycloak" or (service == "features" and not bpmn_enabled(env_values)):
             continue
-        jdbc_url = _required(env_values, "ENGINE_DATABASE_URL" if service == "features" else f"{prefix}_DATABASE_URL")
-        if service == "features" and _required(env_values, "FEATURES_DATABASE_USERNAME") in {env_values.get("ENGINE_DATABASE_USERNAME"), env_values.get("ENGINE_RUNTIME_DATABASE_USERNAME")}:
+        prefix = service.upper()
+        jdbc_url = _required(env_values, database_url_variable(prefix))
+        username = _required(env_values, f"{prefix}_DATABASE_USERNAME")
+        if service == "features" and username in {env_values.get("ENGINE_DATABASE_USERNAME"), env_values.get("ENGINE_RUNTIME_DATABASE_USERNAME")}:
             raise PostgresConfigError("Features, Engine owner and Engine runtime must use distinct accounts.")
         parsed = parse_jdbc_postgres_url(jdbc_url)
         connections.append(
@@ -149,7 +157,7 @@ def service_connections_from_env(
                     host=parsed.host,
                     port=int(parsed.port),
                     database=parsed.database,
-                    username=_required(env_values, f"{prefix}_DATABASE_USERNAME"),
+                    username=username,
                     password=_required(env_values, f"{prefix}_DATABASE_PASSWORD"),
                 ),
                 jdbc_url=jdbc_url,
@@ -184,8 +192,8 @@ def liquibase_connection_for_service(env_values: dict[str, str], service: Servic
     )
 
 
-def build_postgres_plan(env_values: dict[str, str], services: list[str] | None = None, repo_root: Path = REPO_ROOT) -> PostgresPlan:
-    service_connections = service_connections_from_env(env_values, services, repo_root)
+def build_postgres_plan(env_values: dict[str, str], services: list[str] | None = None) -> PostgresPlan:
+    service_connections = service_connections_from_env(env_values, services)
     keycloak_connection = next(connection for connection in service_connections if connection.service == "keycloak")
     admin_connection = admin_connection_from_env(env_values)
     if admin_connection is not None and not has_compose_managed_postgres(env_values):
@@ -203,7 +211,7 @@ def _validate_single_postgres_instance(admin_connection: PostgresConnection, ser
     for service in service_connections:
         actual = (service.connection.host, service.connection.port)
         if actual != expected:
-            variable = "KEYCLOAK_DATABASE_HOST/PORT" if service.service == "keycloak" else f"{service.service.upper()}_DATABASE_URL"
+            variable = "KEYCLOAK_DATABASE_HOST/PORT" if service.service == "keycloak" else database_url_variable(service.service.upper())
             raise PostgresConfigError(
                 "PostgreSQL maintenance URL points to "
                 f"{admin_connection.host}:{admin_connection.port}, but service database {variable} points to "

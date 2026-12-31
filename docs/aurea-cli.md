@@ -2,6 +2,35 @@
 
 `aurea` is the local CLI for `aurea-bootstrap`.
 
+## Upgrading historical installations
+
+This checkout runs targets with `compose_bundle: v5`. The first numbered v5 release is `2026.10.1`. `./aurea target show <version>` reads historical metadata and reports `deployable: false` for an unsupported bundle even if the original manifest allowed deployment. `target use-latest` skips unsupported and withdrawn releases. If `current-release` still points to an old bundle, follow the procedure below before selecting a new target.
+
+1. Read the [Upgrade Notes](https://docs.aurea.software/release-notes/upgrade-notes) for the installed and intended releases. Record the current Git branch or commit and active target. Back up the databases, volumes, `.env`, keys and local overrides using the tools for the installed version. Keep a verified copy outside the checkout. Resolve any local Git changes before switching versions.
+2. Use the matching Bootstrap tag for historical maintenance. Check that the tag and images exist in your distribution. Some historical entries contain only release notes; the public catalog may lack older releases entirely. If a required tag or image is missing, obtain the corresponding historical distribution before proceeding.
+3. Use the migration instructions applicable to the installation. For the legacy tenant/notification migration, use `2026.08.1` (the original `2026.08.0` Git tag still contains v3). For Engine RLS, use `2026.10.0`, the last v4 release. For example, to inspect that checkout:
+
+   ```bash
+   git fetch origin --tags
+   git switch --detach 2026.10.0
+   ./aurea target show 2026.10.0
+   ```
+
+   Run `./aurea` from the checked-out directory. Switching Git revisions leaves `current-release`, generated Compose files and the running installation in place. Select the historical target and run the relevant steps in the Upgrade Notes explicitly. Git checkout alone performs no data migration.
+4. After verification, return with `git switch <original-branch>` (or `git switch --detach <original-commit>` for a detached checkout). Select the intended v5 release with `./aurea target use <version>`, check `./aurea target show`, and complete the release prerequisites before pulling and applying. Review local overrides for references to the retired Features database. The CLI does not choose intermediate releases for you.
+
+## Required intermediate releases
+
+The list of required intermediate releases is currently empty. Bootstrap skips container inspection for this check when the list is empty, the target is a channel (including `dev` and `experimental`), or no required release precedes the target.
+
+For a numbered update, Bootstrap compares `YYYY.MM.PATCH` components numerically. If `source < required release < target`, `aurea install`, `aurea up` (including `--pull` and selected services) and `aurea target apply` stop before changing services. Release Manager uses the same `target apply` check. The error identifies the first required release. Select it with `./aurea target use <version>`, follow its [Upgrade Notes](https://docs.aurea.software/release-notes/upgrade-notes) and complete that deployment before retrying the intended target. Repeat if another step is required. Bootstrap never performs several updates automatically.
+
+`current-release` and the generated `compose.yaml` describe the prepared target. On a configured installation, `target use` and `target use-latest` can warn about a skipped release while still preparing that target. `target refresh`, `target fingerprint` and `pull` remain preparation steps. Pulling new images leaves the existing containers’ image references unchanged.
+
+Bootstrap reads `Config.Image` from the current Compose project's `aurea-admin`, `aurea-gateway` and `aurea-discovery` containers, including stopped replicas. It ignores one-off containers. All three services and all their replicas must have the same numbered tag. Missing containers (including after `docker compose down`), mixed versions, channel tags and digest-only references produce a warning and allow the operation to continue. A runtime inspection failure produces a separate warning. On an existing installation, verify the upgrade path before proceeding. A new installation has no previous release to apply.
+
+Standard `docker compose pull` and `docker compose up -d` still work. Direct Compose commands bypass this check. On the next checked operation, Bootstrap reads the containers then present, including those created by Compose directly. Image tags alone cannot confirm database migrations or service readiness.
+
 ## Commands
 
 ```bash
@@ -26,7 +55,7 @@ aurea target refresh
 
 `aurea init` prepares a default production configuration for the latest deployable release. The standard flow enables managed PostgreSQL and BPMN services, uses the internal `aurea-proxy`, and sets `AUREA_PUBLIC_URL` to the detected host with the internal proxy port, for example `http://hostname:8780`.
 
-After showing the configuration summary, choose `Use this configuration` to write `.env`, or `Open advanced configuration` to choose the target, environment, BPMN, PostgreSQL mode, database naming, and internal proxy port and public URL manually.
+After showing the configuration summary, choose `Use this configuration` to write `.env`, or `Open advanced configuration` to choose the target, environment, BPMN, local OCR, the local language model, PostgreSQL mode, database naming, and internal proxy port and public URL manually.
 
 The initial summary is a proposal of standard settings, not the final advanced configuration. Advanced configuration ends with a final summary and explicit confirmation before writing `.env`. A missing `.env` during the first target selection is normal. Ordinary secrets can be preserved or regenerated. Installation encryption keys are never regenerated during re-init; invalid existing keys stop replacement of the configuration.
 
@@ -200,7 +229,9 @@ aurea env repair modeler
 
 It keeps existing `.env` entries unchanged. After PostgreSQL administrative access is available, `aurea install` creates missing databases and roles idempotently.
 
-For shared-database targets (Compose bundle v5, BPMN), Features is a trusted platform reporting service using the Engine database with its own `FEATURES_DATABASE_USERNAME` / `FEATURES_DATABASE_PASSWORD`. It is separate from Engine owner/runtime, has `NOBYPASSRLS`, `NOSUPERUSER`, `NOCREATEDB`, `NOCREATEROLE`, `NOREPLICATION`, and no persistent DDL or general data-write privileges. Legacy Features database/Liquibase settings are ignored for these targets.
+For Admin, Dashboards, Engine and Modeler with separate runtime and Liquibase logins, provisioning leaves runtime read access to `public.databasechangelog` and `public.databasechangeloglock` and revokes `INSERT`, `UPDATE` and `DELETE`. On a fresh database these tables inherit default privileges when Liquibase creates them, so `aurea install` revokes those writes after migrations finish.
+
+With the `bpmn` profile, Features connects to `ENGINE_DATABASE_URL` with its own `FEATURES_DATABASE_USERNAME` / `FEATURES_DATABASE_PASSWORD`. Its login is separate from Engine owner/runtime, has `NOBYPASSRLS`, `NOSUPERUSER`, `NOCREATEDB`, `NOCREATEROLE`, `NOREPLICATION`, and no persistent DDL or general data-write privileges. Features has no separate database or Liquibase account. Existing `FEATURES_DATABASE_URL` and `FEATURES_LIQUIBASE_*` entries are ignored. If you replace `.env` through `init`, these obsolete entries remain in the automatic backup.
 
 Administrative account provisioning (`aurea install`, `aurea db create features --sql`, or `aurea db render-rls-provisioning-sql`) creates the login and grants:
 
@@ -286,7 +317,7 @@ Aurea Test 01 -> aurea-test-01
 
 `aurea init` writes `PWA_NAME` to `.env` with safe quoting when needed, and Compose passes it to `aurea-gateway` for the `/config/pwa` manifest endpoint. `KEYCLOAK_REALM` remains in `.env` and is always set to `aurea` by the standard init flow.
 
-By default, generated database names and usernames are simple service names such as `admin`, `dashboards`, `engine`, `features`, `keycloak`, and `modeler`. Prefix/suffix naming is available as a naming strategy for external or prepared advanced setups. The `notification` service and its database are not part of the current installation flow.
+The default databases are `admin`, `dashboards`, `engine`, `keycloak` and `modeler`. Each has a login with the same default name. Features has its own `features` login in `engine`. The prefix/suffix naming strategy applies to database names and logins.
 
 Managed PostgreSQL mode generates:
 
@@ -305,6 +336,28 @@ The standard flow enables BPMN services, so `bpmn` is added to `COMPOSE_PROFILES
 
 The Keycloak Compose service sets `KC_DB=postgres`, which selects the database provider. The Keycloak database name is configured separately through `KC_DB_URL_DATABASE`. `aurea-bootstrap` sets both legacy `KEYCLOAK_ADMIN*` variables and newer `KC_BOOTSTRAP_ADMIN_*` variables so the currently used Keycloak 25 image and newer Keycloak images can create the initial master realm admin.
 
+
+## Document recognition
+
+Local recognition is off by default. For targets that include `AUREA_OCR_IMAGE` in `images.env`, run `aurea init`, choose `Open advanced configuration` and answer yes to `Enable local document recognition (OCR)?`. The installer adds the `ocr` profile and sets `AUREA_OCR_ENDPOINT=http://aurea-ocr:8080/v1/ocr`, replacing any previous external address. BPMN is optional.
+
+On an existing installation, select a target that includes OCR. After updating Bootstrap, run `aurea target refresh` to regenerate an older Compose file. Append `ocr` to the existing `COMPOSE_PROFILES` in `.env` and run `aurea up --pull ocr dashboards`. The Aurea CLI supplies the local URL when the endpoint is absent or empty. Clear any old external address first. Direct Docker Compose users should keep the endpoint set by the installer.
+
+The CPU service has limits of 2 vCPU and 1536 MiB. The models are included in the image. Other containers on `aurea-cloud-network` can call the OCR service without authentication. No OCR port is published on the host.
+
+To stop local OCR, run `aurea down ocr` before removing the profile. Remove the local endpoint and run `aurea up dashboards`. To use an external provider instead, leave the profile off and set `AUREA_OCR_ENDPOINT` to a trusted URL such as `https://ocr.example.org/v1/ocr`. Dashboards sends page images to that URL. The provider must also serve `GET /v1/languages`.
+
+## Local language model
+
+The optional `llm` profile runs Qwen3 4B Instruct 2507 on CPU in `aurea-llm`. It is independent of `ocr` and `bpmn`. Dashboards can ask the model for missing fields with descriptions. Suggestions remain separate from the extracted values. Check the quoted text and the party it refers to before accepting a value.
+
+On a target that includes `AUREA_LLM_IMAGE`, enable the local language model in the advanced configuration of `aurea init`. This replaces any custom model endpoint and alias with the local settings. For an existing installation, run `aurea target refresh` after updating Bootstrap, append `llm` to `COMPOSE_PROFILES` in `.env`, clear any external LLM settings and run `aurea up --pull llm dashboards`. The CLI supplies `AUREA_LLM_ENDPOINT=http://aurea-llm:8080/v1`. Set it explicitly if using Compose directly.
+
+- The service has limits of 4 vCPU and 4 GiB RAM. It handles one request at a time with a 4096-token context and unloads the model after five idle minutes.
+- The first start downloads the [pinned 2.5 GB GGUF file](https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/tree/a06e946bb6b655725eafa393f4a9745d460374c9) from Hugging Face into the `aurea-llm-models` volume. For offline use, place `Qwen3-4B-Instruct-2507-Q4_K_M.gguf` at the root of that volume in advance. The service checks SHA-256 before loading the file. A slow download may outlast the installer's readiness check. Check `aurea logs llm` before retrying.
+- The API has no published host port or authentication. Only trusted containers should share `aurea-cloud-network`. Dashboards sends the full text of the relevant page, field descriptions and the definition ID to the configured endpoint.
+
+To disable the service, run `aurea down llm`, remove `llm` from the profiles, clear `AUREA_LLM_ENDPOINT` and run `aurea up dashboards`. To connect a different trusted server, leave the profile off and set its API base URL in `AUREA_LLM_ENDPOINT` and its model alias in `AUREA_LLM_MODEL`. The server must support Chat Completions with JSON Schema and return that alias. The default alias is `qwen3-4b-instruct-2507`.
 
 ## Backup
 
@@ -335,13 +388,13 @@ Each archive contains `manifest.json` with the active target, selected sections,
 
 The command uses the shared Aurea CLI status UI. In an interactive terminal it shows a live step board with a progress bar, spinner, per-step duration and short status messages. The live board keeps spinner refresh separate from terminal progress reporting so long-running steps keep their animation without flooding compatible terminals with progress escape sequences. Terminals that understand OSC 9;4/ConEmu progress escape sequences, such as Windows Terminal-compatible clients, can show command progress in the tab or taskbar; set `AUREA_TERMINAL_PROGRESS=0` to disable this integration. Tabby has its own percentage-scanning progress detection, so its tab indicator may not reliably follow Rich live-rendered progress. Database sizes are estimated best-effort before dumps by asking PostgreSQL for `pg_database_size(current_database())`; unavailable estimates do not block the backup. The progress bar is step-based, not byte-perfect inside a single `pg_dump`, because `pg_dump` custom-format output does not expose reliable byte-level stream progress.
 
-Database backup first uses service database credentials from `.env`. Dumps are PostgreSQL custom-format archives created with `pg_dump --format=custom --no-owner --no-privileges`, with `--exclude-schema` for known database infrastructure schemas. This keeps backups restore-friendly for `pg_restore`, including selective restore through the archive TOC. Database-level infrastructure such as extensions, FDW servers, user mappings and foreign tables is treated as environment configuration rather than application data and is skipped during restore; use `aurea db configure-fdw` to recreate or refresh Keycloak FDW bridges when needed.
+Database backups use one `pg_dump --format=custom` per selected database. By default dumps retain PostgreSQL owners, grants, revocations, default privileges, RLS policies and large objects. The v5 archive layout and `backup_format: 1` are unchanged. The manifest records configured source role names without passwords in `database_roles` or, for Engine with projects, the existing `engine_project_schema_backup` field. PostgreSQL roles, role memberships and passwords belong to the target installation.
 
-`--database SERVICE` narrows backup creation to selected database services and may be repeated. For example, `aurea backup create --database keycloak` creates an archive containing only the Keycloak database dump. Supported current database service names are `admin`, `dashboards`, `engine`, `features`, `keycloak` and `modeler`. Archives from older installations may still contain a legacy `notification` dump.
+`--database SERVICE` narrows backup creation to selected databases and may be repeated. Supported names are `admin`, `dashboards`, `engine`, `keycloak` and `modeler`. Use `aurea backup create --database engine` to back up the shared Engine/Features database once.
 
-Backup excludes known database infrastructure schemas from the `pg_dump` output. Currently the `cron` schema (from the `pg_cron` extension) is excluded via `--exclude-schema=cron`. The `cron` schema and its job scheduling metadata are treated as environment infrastructure rather than application data, and should be recreated by environment configuration, bootstrap, or migration scripts when needed. Restore derives the set of application schemas from the dump TOC: `public` and `runtime` are always included, and custom schemas are included when they contain regular application objects such as tables, views, sequences, functions or table data. Schemas that contain only FDW/foreign-table imports remain managed by environment-specific bootstrap or deployment scripts rather than by application backup restore.
+Backup excludes the `cron` schema (`pg_cron` jobs). Restore also filters out database-level objects, extensions, FDW servers, user mappings, foreign tables and their metadata. Prepare this infrastructure separately on the target.
 
-If `pg_dump` fails because the service user cannot read PostgreSQL large objects, the command retries the affected database with managed PostgreSQL admin credentials or external PostgreSQL maintenance credentials when they are configured. This fallback is recorded in `manifest.json` as `database-dump-used-admin-connection:<service>`. If no elevated connection is available, the command fails rather than silently creating an incomplete database backup.
+The first attempt uses the service's Liquibase/owner credentials from `.env`. If `pg_dump` cannot read a table or large object, the command can retry with the managed PostgreSQL admin or the external maintenance account on the same host and port. The manifest records `database-dump-used-admin-connection:<service>`. Without sufficient access the backup fails.
 
 As an explicit emergency/compatibility option, `--exclude-large-objects` adds `pg_dump --no-large-objects` and stores database dumps without PostgreSQL large objects. This can be useful when large object privileges cannot be fixed immediately, but the resulting database backup may be incomplete if the application uses large objects for real data. The omission is recorded in `manifest.json` as `database-large-objects-excluded:<service>`.
 
@@ -349,15 +402,13 @@ As an explicit emergency/compatibility option, `--exclude-large-objects` adds `p
 
 ### Engine databases with project schemas
 
-The Engine database may contain project schemas owned by the dedicated project migration login. When these schemas exist, Aurea keeps a single `db/engine.dump`, but uses the configured maintenance connection (managed PostgreSQL admin or external maintenance) for the foreign-key integrity check and dump. That connection must read all objects and bypass RLS so all organizations' rows are included. Unlike ordinary dumps, this Engine dump includes object ownership and ACLs. The manifest's `engine_project_schema_backup` entry records the four configured role names and identifies the Engine dump as retaining owners and ACLs; the ordinary dump options apply to the other dumps. Other databases and Engine databases without project schemas use the existing backup path.
+When Engine contains `p_*` project schemas, the configured maintenance connection must read all objects and bypass RLS for the foreign-key check and dump. The single `db/engine.dump` includes the projects, their data and their Liquibase histories. The project schemas must belong to the dedicated migration login.
 
 Use a maintenance window: do not run project deployments, role/grant changes or other schema-changing operations during the backup. `--exclude-large-objects` is not supported for Engine databases containing project schemas. Project schemas containing foreign tables or extension objects require a DBA-managed backup/restore.
 
-For these Engine dumps, restore requires PostgreSQL superuser maintenance credentials on the Engine server and a prepared database with the original configured Engine owner/runtime, Features and project migration role names and all other referenced roles already present. The command verifies the four configured role names and their existence before pre-cleaning the Engine database. Other role references are resolved by PostgreSQL during the transaction; missing custom roles cause rollback. It does not create roles, change role attributes, grant administrator privileges to services or remap role names. A backup with project schemas but without ownership/ACL metadata is not restored by the legacy path. If the target contains project schemas absent from the archive, ask the DBA to review and remove those extra schemas deliberately before retrying.
+Project restore requires a PostgreSQL superuser maintenance connection on the Engine server. The four target roles (Engine owner, runtime, Features and project migrations) must be distinct and already exist. Restore refuses project dumps without project role metadata, unexpected project owners on the target and target projects missing from the dump. Have the DBA review extra schemas before retrying.
 
-Project schemas present in the archive are recreated with their recorded owners, privileges (including schema/default ACLs), data, policies and Liquibase history. Missing application schemas and restored project schemas are created by PostgreSQL with their recorded ownership and schema ACLs. Existing platform schemas retain their provisioned ownership and schema-level ACLs; ordinary object owners and ACLs are restored. Restore rolls back if the migration role has CREATE on protected schemas. Infrastructure objects are excluded as before. Project schemas must not have dependent infrastructure objects outside the restore scope (DROP SCHEMA CASCADE could remove them); use a DBA-managed restore in that case. Use trusted Aurea backup archives only.
-
-The role-preserving Engine path first generates SQL with native `pg_restore` using the filtered archive TOC. It then applies pre-clean and restore SQL in one PostgreSQL transaction; a SQL failure rolls both back. Allow additional temporary disk space for the generated SQL in the PostgreSQL client container. This transaction covers the Engine database, not other databases or configuration/volume restore steps.
+Project schemas are dropped and recreated with their owners and schema/default ACLs. Restore rolls back if the migration role has `CREATE` on a protected schema. If infrastructure depends on objects that restore drops with `CASCADE`, use a DBA-managed restore.
 
 ### Restore
 
@@ -402,13 +453,33 @@ aurea backup restore ARCHIVE --allow-target-mismatch
 
 Before making changes, restore extracts the archive to a temporary directory, validates safe paths, rejects links and unsupported tar entries, reads `manifest.json`, verifies `checksums.sha256`, and checks that the requested sections exist in the archive inventory. By default it also checks that the currently active target matches the target stored in the backup manifest. If the target differs, switch it explicitly with `aurea target use <target>` before restore, or use `--allow-target-mismatch` only for a deliberate compatibility/migration scenario.
 
-`--database SERVICE` and `--volume NAME` narrow restore to specific inventory entries and may be repeated. When either selector is used without `--config-only`, `--database-only` or `--volumes-only`, restore limits the selected sections to the requested database and/or volume sections, so `aurea backup restore ARCHIVE --database keycloak` restores only the Keycloak database dump and does not restore local configuration or volumes. Supported current database service names are `admin`, `dashboards`, `engine`, `features`, `keycloak` and `modeler`; legacy archives may still contain `notification`; restore skips that retired database, leaving the archive unchanged. Extract and restore its dump manually if needed. Supported volume names currently include `aurea-rabbitmq-data` and `aurea-release-manager-home`.
+`--database SERVICE` and `--volume NAME` narrow restore to specific inventory entries and may be repeated. When either selector is used without `--config-only`, `--database-only` or `--volumes-only`, restore limits the selected sections to the requested database and/or volume sections, so `aurea backup restore ARCHIVE --database keycloak` restores only the Keycloak database dump. Database names match the backup list above. Supported volumes are `aurea-rabbitmq-data` and `aurea-release-manager-home`.
+
+Older archives can contain separate `notification` or `features` dumps. Restore reports and skips these entries, leaving the archive unchanged. A retired dump cannot be selected or redirected into the Engine database. Use the original Bootstrap version for a full historical restore.
 
 By default restore fails if application Docker Compose services are running or if their state cannot be verified. For database restore with compose-managed PostgreSQL, the `aurea-postgresql` service may remain running and should be started explicitly after `aurea down`. `--dry-run` reports running-service issues without blocking. Use `--force-running` only when deliberately restoring on a live environment and accepting the risk of partial or inconsistent service state.
 
 Configuration restore copies only the same allow-listed local configuration files that `aurea backup create` stores. Before overwriting configuration files, restore writes a small safety snapshot under `.aurea/restore-safety/`.
 
-Database restore is in-place. It does not drop or create databases, roles, extensions, FDW servers, user mappings, or other database-level infrastructure. The role-preserving Engine project-schema path is described above; the following describes the ordinary restore path. It reads each custom dump TOC with `pg_restore --list`, filters infrastructure entries such as extensions, FDW objects, foreign tables and schema ownership/ACL/comment entries, then restores the filtered archive with `pg_restore --use-list`. Restore always includes `public` and `runtime`; custom schemas are included only when the archive contains regular non-FDW objects in those schemas. Before restore, it creates missing selected schemas when possible, pre-cleans service-owned large objects, and pre-cleans service-owned objects in the selected restore schemas while preserving extension-owned objects and foreign-only integration schemas. The final restore intentionally does not use `pg_restore --clean`; cleanup is controlled by Aurea before `pg_restore` runs, avoiding unsafe `DROP SCHEMA` attempts for customer-specific FDW schemas while still keeping ordinary custom-schema tables restorable. Large-object OID collisions from previous restore attempts are removed before `lo_create` is replayed. This assumes the target environment has already been initialized with the required databases and base infrastructure. When PostgreSQL is compose-managed, restore checks that `aurea-postgresql` is running before streaming the dump, because the restore command intentionally does not start it automatically. If Admin or Dashboards FDW validation fails after restore, run `aurea db configure-fdw`.
+#### Restoring databases
+
+Use trusted archives only: restore executes SQL from the dump. Prepare the databases and roles first, including role attributes and memberships such as Features' `pg_read_all_data` and `NOBYPASSRLS`. On an empty target install the required extensions (including Engine's `unaccent`). If Admin or Dashboards uses Keycloak FDW, restore Keycloak first and run `aurea db configure-fdw` before restoring the dependent databases. The CLI leaves these prerequisites under operator control.
+
+**Each database has one transaction.** The CLI filters the archive inventory from `pg_restore --list`, then uses `pg_restore --single-transaction --use-list` to generate SQL without separate commits for large objects. It inserts cleanup and final checks into that transaction and runs it through `psql` with `ON_ERROR_STOP`. A SQL error rolls back changes to the current database, preserving its previous tables and files. Earlier databases may already have committed; later steps are skipped. Configuration and volumes have separate restore steps. Reserve temporary space for the extracted archive and the largest expanded SQL script on the Bootstrap host, and for one custom dump in the client container.
+
+Restore replaces application objects in `public`, `runtime` when present, and schemas containing ordinary application objects. Existing non-project schemas keep their installed owners. Restore leaves `public` and FDW schema permissions under local control and reapplies archived grants on other application schemas. PostgreSQL creates missing application schemas with their archived owners and grants. Restore resets the service owner's per-schema defaults before replaying archived ACLs so target defaults cannot silently regrant access to restricted tables. Review the source permissions before backup: the dump also preserves misconfigured grants.
+
+Use `--database-only` or `--database SERVICE` when the target has different credentials: a full restore replaces local configuration first. The CLI maps recorded owner, runtime, Features and project migration names to the corresponding target `.env` names in PostgreSQL ownership, grants, default privileges and policy role lists. Data, function bodies and policy expressions stay unchanged. Review hard-coded names in custom SQL separately. Additional owners and grantees must exist under their original names. The CLI does not create or rename roles or change role memberships.
+
+Ordinary restore uses the service owner. If the dump contains other object owners or cleanup needs to remove another service role's large objects, restore uses the managed admin or configured external maintenance login on the same server when available. That login needs permission to remove existing application objects and files and to restore the recorded owners, data and grants. On external PostgreSQL, use an account with the necessary role memberships and RLS access, or arrange a DBA restore. Insufficient permissions cause rollback.
+
+Cleanup unlinks large objects belonging to configured service accounts before replaying the original OIDs. Large objects belonging to other accounts remain in place; an unresolved OID collision aborts restore. An explicit `--exclude-large-objects` backup cannot recover files and leaves existing large objects in place.
+
+**Older v5 archives.** Project dumps already carry ACLs and use the same project safeguards. Ordinary custom dumps made with `--no-privileges` still carry owners. Restore uses the archived `.env` for name mapping when available. Without a source role inventory, use the original names. If restore cannot match an owner to a configured service role, it stops before cleanup of that database. Ask the DBA to review ownership in that case.
+
+For dumps without ACLs, the CLI warns and rebuilds standard runtime table/sequence access and defaults, revokes runtime access to Liquibase tables, and revokes `PUBLIC` execution of `aurea` functions. With BPMN enabled, Features receives the public API and outbox grants. Restore also grants file access for Modeler (including audit history) and Dashboards (wiki attachments, cached images and report branding). Review custom grants, revocations and other large-object access with the DBA: missing ACLs cannot be recovered exactly.
+
+#### Restoring volumes
 
 Volume restore clears the selected named volume contents through the owning Compose service image and then extracts the archived tar stream into the service mount path. The selected services must not be running unless `--force-running` is used.
 
@@ -703,11 +774,13 @@ It prints no secrets and writes no consumer config file.
 
 `aurea db configure-fdw` configures the `postgres_fdw` foreign schema used by application databases to read Keycloak data. Run it after `aurea db bootstrap`, after `aurea up aurea-keycloak`, and after `aurea keycloak bootstrap`, because Keycloak must initialize its own tables in the `keycloak` database before they can be imported as foreign tables. The command checks whether the Keycloak schema looks ready before configuring the Admin and Dashboards databases.
 
+Before Admin migration 038, deploy the Keycloak provider that creates `public.org_profile_attribute` and `public.org_protected_attribute`. Run `aurea db configure-fdw` to import both into the Admin database only. Verify both relations are readable by the Admin service before restarting it.
+
 FDW is Bootstrap-owned infrastructure, including `keycloak.user_manager_organization_view` in both application databases and SELECT/USAGE grants for their runtime roles. Run `aurea db configure-fdw` before Admin/Dashboards Liquibase migrations on both fresh installs and upgrades. It takes no required arguments, reads the installation `.env`, and requires PostgreSQL maintenance credentials (or DBA provisioning without maintenance access). Repeated runs import only missing foreign tables and reconcile mappings/grants without replacing existing foreign tables or dependent application views. Application migrations do not create or repair FDW.
 
 `aurea doctor` checks the native `public.user_manager_organization_view` in Keycloak separately from the foreign tables in Admin/Dashboards, including SELECT/schema USAGE for configured runtime and Liquibase logins. These are direct PostgreSQL checks and do not require healthy Admin/Dashboards HTTP endpoints. Missing FDW suggests `aurea db configure-fdw`, then retrying the application migration. A missing Keycloak source view requires deploying/migrating the Keycloak manager provider first; FDW reconfiguration cannot create it. Doctor never applies these repairs automatically.
 
-Bundles v4 and v5 declare `pull_policy: never` on `aurea-postgresql-client`. Doctor reads effective configuration (including inactive `tools` and overrides), verifies that the client has this policy, an image and no build, then uses the original Compose files with `run --no-deps`. It never rewrites Compose, normalizes CPU values or uses `run --pull`. This avoids the Compose 2.29.1 JSON roundtrip issue without changing resource limits. An unsafe override blocks checks rather than being silently repaired; missing cached client images are reported without pulling or building them.
+Bundle v5 declares `pull_policy: never` on `aurea-postgresql-client`. Doctor reads effective configuration (including inactive `tools` and overrides), verifies that the client has this policy, an image and no build, then uses the original Compose files with `run --no-deps`. It never rewrites Compose, normalizes CPU values or uses `run --pull`. This avoids the Compose 2.29.1 JSON roundtrip issue without changing resource limits. An unsafe override blocks checks; missing cached client images are reported without pulling or building them.
 
 On an existing checkout, explicitly run `aurea target refresh` to regenerate Compose from the updated bundle before rerunning doctor; `aurea install` already refreshes its target. Doctor never performs the refresh itself. If a standalone database command needs an uncached client, explicitly run `aurea pull postgresql_client` first. Install does this in its database preparation stage. These explicit client downloads resolve the effective image (including overrides) and use the Docker/Podman-compatible `docker pull` image command, because Compose may skip its own pull when service policy is `never`. Other services retain their existing pull behavior.
 
@@ -715,15 +788,15 @@ With PostgreSQL maintenance access, `aurea db configure-fdw` (also run by `aurea
 
 This server default applies to all queries using that server, not just a particular Admin or Dashboards query. Other foreign servers are unchanged by this option reconciliation. Explicit foreign-table options remain unchanged and take precedence; tables on `keycloak` with an explicit false value produce a PostgreSQL warning naming the table. These warnings are visible when running the SQL directly with `psql`; the current CLI runner suppresses successful `psql` stderr. Remote estimates add remote planning work and round trips and do not guarantee a particular query plan or a performance improvement.
 
-When external PostgreSQL is prepared by a DBA and maintenance access is unavailable, generate the missing service database DDL from the local `.env`:
+For external PostgreSQL without maintenance access, generate SQL for the Features login from the local `.env` with BPMN enabled:
 
 ```bash
 aurea db render-provisioning-sql --service features > aurea-features-provisioning.sql
 ```
 
-Execute the file as a PostgreSQL administrator. It creates or updates the selected service role and database idempotently; application migrations still run when `aurea-features` starts. The command defaults to `features` and is separate from `render-rls-provisioning-sql`, which intentionally does not create databases.
+Execute the file as a PostgreSQL administrator. The default service, `features`, creates or updates the login and grants inherited read access. Engine runs the database migrations. During installation, Bootstrap waits for them and grants access to the platform SQL API before starting Features.
 
-The shorter equivalent supports every installation database:
+The shorter equivalent supports every installation database and the Features login:
 
 ```bash
 aurea db create features --sql > features.sql
@@ -734,11 +807,7 @@ aurea db create keycloak --sql > keycloak.sql
 aurea db create modeler --sql > modeler.sql
 ```
 
-`aurea db create SERVICE` bez `--sql` próbuje utworzyć bazę bezpośrednio przez skonfigurowane dane maintenance. Flaga `--sql` generuje plik dla DBA:
-
-```bash
-aurea db create features --sql > features.sql
-```
+Without `--sql`, `aurea db create SERVICE` uses the configured maintenance connection.
 
 Engine images supporting startup configuration persist the RabbitMQ address from the environment before starting the queues. If the stored address already matches `.env`, `aurea install` skips the database update and restart. For older Engine images, the installer can initialize a factory or missing configuration and restart Engine only when needed. If that restart fails after the configuration was saved, restart `aurea-engine` manually before continuing. A mismatched custom configuration is preserved and reported as a warning rather than overwritten by the installer.
 
@@ -857,7 +926,7 @@ servers. Existing local Mailpit certificates are not removed automatically.
 
 ## Internal Reverse Proxy
 
-The active v4 Compose bundle includes `aurea-proxy`, an nginx-based internal reverse proxy and the standard entrypoint for core Aurea services. It publishes Aurea on one host port:
+The v5 Compose bundle includes `aurea-proxy`, an nginx-based internal reverse proxy and the standard entrypoint for core Aurea services. It publishes Aurea on one host port:
 
 ```env
 AUREA_PROXY_HTTP_PORT=8780
@@ -872,11 +941,11 @@ https://aurea.example.com -> http://127.0.0.1:8780
 
 The standard proxy routes `/auth` to Keycloak, core API/config/PWA/OpenAPI paths and WebDAV on `/api/webdav` to the gateway, `/api/release-manager/` to Release Manager, `/mailpit/` to Mailpit, `/modeler` to the modeler frontend, and `/` to the dashboard frontend. Supported bundles publish only the standard proxy port. Imgproxy is available to services on the internal container network and is not exposed by the standard proxy. If a custom integration requires external access, explicitly configure a local Compose override and a separate, appropriately restricted reverse proxy route.
 
-Bundle v4 limits `aurea-proxy` to 0.5 CPU and 128M of memory, with reservations of 0.1 CPU and 32M. `aurea-release-manager` has a memory limit of 384M and a reservation of 192M.
+Bundle v5 limits `aurea-proxy` to 0.5 CPU and 128M of memory, with reservations of 0.1 CPU and 32M. `aurea-release-manager` has a memory limit of 384M and a reservation of 192M.
 
 At container startup, `/docker-entrypoint.d/15-aurea-proxy-resolver.sh` reads the first `nameserver` from the container's `/etc/resolv.conf` and writes `/tmp/aurea-resolver.conf`. This works with both Docker and Podman without runtime detection. Variable-based upstreams keep nginx DNS resolution dynamic (`valid=30s`, `ipv6=off`). For unusual environments, set `AUREA_PROXY_DNS_RESOLVER` in `.env` to a single IPv4 or bare IPv6 address; a non-empty override takes precedence. A missing resolver or unsafe value aborts startup. The bind-mounted script must retain its repository executable mode (`0755`); nginx's standard entrypoint skips non-executable `.sh` files.
 
-After updating the checkout, regenerate `compose.yaml` with `aurea target use` for your selected v4 target and recreate `aurea-proxy`. Its current `nginx -t` healthcheck only checks configuration validity, not HTTP availability; changing it requires verifying an HTTP client in the deployed proxy image.
+After updating the checkout, regenerate `compose.yaml` with `aurea target refresh` for the active v5 target and recreate `aurea-proxy`. Its `nginx -t` healthcheck checks configuration validity; HTTP availability requires a separate probe.
 
 ### WebDAV behind an external Apache proxy
 
@@ -975,9 +1044,9 @@ Runtime commands are implemented by the Python CLI.
 
 Use `aurea pull` to pull configured images without starting containers. It accepts the same short names and groups as `aurea up`, for example `aurea pull postgresql_client`, `aurea pull modeler` or `aurea pull aurea-postgresql`, and `--plain-output` for CI-style logs. Use `aurea up --pull` when you want to pull and then start services.
 
-### Applying a prepared update (bundles v4 and v5)
+### Applying a prepared update
 
-On an existing installation, take a backup before selecting the new target. Then pull once and apply to update the running services:
+On an existing installation, take a backup and check for [required intermediate releases](#required-intermediate-releases) before selecting the new target. Then pull once and apply to update the running services:
 
 ```bash
 ./aurea target use <version>
@@ -989,7 +1058,7 @@ Full `aurea pull` includes the PostgreSQL client even with the `tools` profile i
 
 Apply validates `.env`, verifies that the generated `compose.yaml` matches the selected target, checks the active services’ local images and rejects dependencies on excluded services before startup. Docker Compose receives `up --pull never --no-build --wait`; on Podman, Bootstrap waits for the configured healthchecks after dependency-ordered local startup. The GUI excludes the proxy and Release Manager. `--wait-timeout SECONDS` sets the readiness limit (default 900). Apply does not connect to application databases. Fresh `install` still waits for migrations before provisioning grants and initializing other components.
 
-When upgrading an older installation, select or refresh the target before pulling: early v4 definitions lacked an Engine readiness probe. Keep the target's healthchecks in local overrides. Apply does not provision new database roles; complete the release-specific prerequisites first. To restore an old image that predates its current probe, use its matching backed-up Compose definition and Bootstrap version.
+If the generated `compose.yaml` still identifies a different bundle after a checkout, run `aurea target refresh` for the selected v5 target before pulling. Keep the target's healthchecks in local overrides. Apply does not provision new database roles; complete the release-specific prerequisites first.
 
 For automation, `./aurea target fingerprint` prints a single SHA-256 on success. It hashes the selected target, manifest, `images.env`, bundle template and effective service-to-image/platform/pull-policy mapping (active profiles plus the tools client). Platform selection includes `DOCKER_DEFAULT_PLATFORM` resolved by the Compose provider (`config --environment`), also for the explicit client pull. Neither configuration values nor raw Compose environment output are logged. The fingerprint does not inspect the registry. Release Manager compares it around a successful pull and again before apply, keeping it only in memory. Coordinate manual changes on the host outside these operations.
 

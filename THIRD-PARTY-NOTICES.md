@@ -18,8 +18,11 @@ The images distributed by Tecna retain the applicable third-party notices:
   system package copyright/license files and the notices supplied by upstream.
 - Tomcat and Keycloak: the license and notice files in their distributions.
 
-The PostgreSQL, RabbitMQ, Nginx, Mailpit and imgproxy images referenced directly
-from upstream registries are supplied by their respective publishers.
+The PostgreSQL, RabbitMQ, Nginx, Mailpit, imgproxy and llama.cpp images referenced
+directly from upstream registries are supplied by their respective publishers.
+The optional local language model uses [llama.cpp](https://github.com/ggml-org/llama.cpp)
+and downloads [Qwen3-4B-Instruct-2507 in GGUF format](https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF)
+separately on first start.
 
 ## Corresponding source code
 

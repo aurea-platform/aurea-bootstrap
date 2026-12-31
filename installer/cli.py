@@ -57,7 +57,10 @@ from .postgres_bootstrap import (
     validate_keycloak_fdw,
     validate_existing_postgres_connections,
 )
-from .postgres_config import DATABASE_SERVICES, PostgresConfigError, PostgresPlan, build_postgres_plan, parse_compose_profiles, parse_jdbc_postgres_url
+from .postgres_config import (
+    DATABASE_SERVICES, JDBC_URL_SERVICES, PostgresConfigError, PostgresPlan, bpmn_enabled, build_postgres_plan,
+    parse_jdbc_postgres_url,
+)
 from .process import REPO_ROOT
 from .redaction import REDACTED, is_secret_key, redact, secret_values
 from .release_manager_credentials import configure_release_manager_credentials
@@ -66,13 +69,14 @@ from .secrets import ENCRYPTION_KEYS, encryption_key_init_hint, generate_secret
 from .self_install import install_cli, uninstall_cli
 from .target_commands import show_target, use_latest_release, use_target
 from .target_apply import apply_target, print_fingerprint
-from .targets import has_active_target, print_no_active_installation_target, read_active_target, refresh_active_target, target_display_path, shared_features_target
+from .targets import (
+    check_update_path, ensure_target_is_deployable, has_active_target, print_no_active_installation_target,
+    read_active_target, refresh_active_target, target_display_path,
+)
 
 
 ENV_VAR_NAME_PATTERN = re.compile(r"^[A-Z_][A-Z0-9_]*$")
-INSTALL_POSTGRES_SERVICES = DATABASE_SERVICES
 INSTALL_READY_TIMEOUT_SECONDS = 900
-REPAIRABLE_DATABASE_SERVICES = ("admin", "dashboards", "engine", "features", "keycloak", "modeler")
 SERVICE_CLIENT_SECRET_VARS = {
     "admin": "ADMIN_CLIENT_SECRET",
     "dashboards": "DASHBOARDS_CLIENT_SECRET",
@@ -95,6 +99,16 @@ def main(argv: list[str] | None = None) -> int:
         if not hasattr(args, "handler"):
             parser.print_help()
             return 1
+
+        # These commands can reach an installation without going through load_active_target.
+        uses_compose = args.command in {"db", "verify-rls-engine", "keycloak", "mcp"} or (
+            args.command == "env" and args.env_command == "validate"
+        )
+        if uses_compose or args.command in {"init", "config"} or (args.command == "env" and args.env_command == "repair"):
+            target = read_active_target(REPO_ROOT)
+            compose_path = REPO_ROOT / "compose.yaml" if uses_compose else None
+            if target is not None and not ensure_target_is_deployable(target, compose_path=compose_path):
+                return 1
 
         return args.handler(args)
     except KeyboardInterrupt:
@@ -166,7 +180,7 @@ def build_parser() -> argparse.ArgumentParser:
     repair_parser = env_subparsers.add_parser("repair", help="Repair selected .env values")
     repair_parser.set_defaults(handler=lambda _args, p=repair_parser: print_help(p))
     repair_subparsers = repair_parser.add_subparsers(dest="env_repair_command")
-    for service_name in REPAIRABLE_DATABASE_SERVICES:
+    for service_name in DATABASE_SERVICES:
         repair_service = repair_subparsers.add_parser(service_name, help=f"Add missing {service_name} variables without replacing .env")
         repair_service.set_defaults(handler=handle_env_repair_service, service=service_name)
     repair_whitespace = repair_subparsers.add_parser("quote-whitespace", help="Quote .env values containing whitespace without replacing .env")
@@ -235,22 +249,22 @@ def build_parser() -> argparse.ArgumentParser:
     db_render_rls_sql.set_defaults(handler=lambda _args: run_render_rls_provisioning_sql())
     db_render_provisioning_sql = db_subparsers.add_parser(
         "render-provisioning-sql",
-        help="Render DBA SQL for creating one service database and role",
+        help="Render DBA SQL for a service database or a dedicated login",
     )
     db_render_provisioning_sql.add_argument(
         "--service",
-        choices=[*INSTALL_POSTGRES_SERVICES, "project-migrations"],
+        choices=[*DATABASE_SERVICES, "project-migrations"],
         default="features",
         help="Database service to provision (default: features)",
     )
     db_render_provisioning_sql.set_defaults(handler=lambda args: run_render_database_provisioning_sql(args.service))
     db_create = db_subparsers.add_parser(
         "create",
-        help="Render DBA SQL for creating one service database and role",
+        help="Provision a service database or a dedicated login",
     )
     db_create.add_argument(
         "service",
-        choices=[*INSTALL_POSTGRES_SERVICES, "project-migrations"],
+        choices=[*DATABASE_SERVICES, "project-migrations"],
         help="Database service or project migration login to provision",
     )
     db_create.add_argument("--sql", action="store_true", help="Render SQL instead of applying it through maintenance access")
@@ -271,7 +285,7 @@ def build_parser() -> argparse.ArgumentParser:
     db_configure_message_queue.set_defaults(handler=lambda _args: run_engine_message_queue_config_bootstrap())
     db_engine_access = db_subparsers.add_parser("bootstrap-engine-access", help="Initialize Engine function access grants")
     db_engine_access.set_defaults(handler=lambda _args: run_engine_function_access_bootstrap())
-    db_features_access = db_subparsers.add_parser("grant-features", help="Grant and verify Features access to Engine DB (v5, BPMN)")
+    db_features_access = db_subparsers.add_parser("grant-features", help="Grant and verify Features access to Engine DB (BPMN)")
     db_features_access.set_defaults(handler=handle_db_grant_features)
     db_release_lock = db_subparsers.add_parser("release-liquibase-lock", help="Release a Liquibase changelog lock")
     db_release_lock_subparsers = db_release_lock.add_subparsers(dest="liquibase_service")
@@ -408,11 +422,11 @@ def handle_db_grant_features(_args: argparse.Namespace) -> int:
     if not env_path.is_file():
         print("Error: .env was not found. Run aurea init first.")
         return 1
-    if not shared_features_target(REPO_ROOT):
-        print("Error: aurea db grant-features requires an active target with compose_bundle: v5.")
+    if not has_active_target(REPO_ROOT):
+        print_no_active_installation_target()
         return 1
     values = parse_env_file(env_path)
-    if "bpmn" not in parse_compose_profiles(values.get("COMPOSE_PROFILES", "")):
+    if not bpmn_enabled(values):
         print("Error: aurea db grant-features requires the BPMN profile (COMPOSE_PROFILES=bpmn).")
         return 1
     return run_features_access_bootstrap(REPO_ROOT)
@@ -523,24 +537,24 @@ def handle_env_repair_service(args: argparse.Namespace) -> int:
         ]
     else:
         names = [
-            f"{service.upper()}_DATABASE_URL",
             f"{service.upper()}_DATABASE_USERNAME",
             f"{service.upper()}_DATABASE_PASSWORD",
             SERVICE_CLIENT_SECRET_VARS[service],
             *SERVICE_LIQUIBASE_VARS.get(service, ()),
         ]
+        if service in JDBC_URL_SERVICES:
+            names.insert(0, f"{service.upper()}_DATABASE_URL")
     missing = [name for name in names if not values.get(name)]
-    if service == "features":
-        missing = [name for name in missing if name != "FEATURES_DATABASE_URL"]
     if not missing:
         print(f"{service} environment variables are already configured.")
         return 0
 
     generated: dict[str, str] = {}
-    source_url = next((values.get(name, "") for name in ["ADMIN_DATABASE_URL", "DASHBOARDS_DATABASE_URL", "ENGINE_DATABASE_URL", "MODELER_DATABASE_URL"] if values.get(name)), "")
+    sources = (f"{name.upper()}_DATABASE_URL" for name in JDBC_URL_SERVICES)
+    source_url = next((values[name] for name in sources if values.get(name)), "")
     if service == "keycloak" and not source_url and values.get("KEYCLOAK_DATABASE_HOST"):
         source_url = f"jdbc:postgresql://{values['KEYCLOAK_DATABASE_HOST']}:{values.get('KEYCLOAK_DATABASE_PORT', '5432')}/keycloak"
-    if not source_url:
+    if not source_url and service != "features":
         print(f"Error: cannot derive {service.upper()} database connection from the existing .env.")
         print("Set the database host/URL manually with aurea env set, then rerun this command.")
         return 1
@@ -553,7 +567,7 @@ def handle_env_repair_service(args: argparse.Namespace) -> int:
             print(f"  aurea env set {service.upper()}_DATABASE_URL jdbc:postgresql://<host>:<port>/{service}")
             return 1
         database = parsed.database
-        for suffix in ("admin", "dashboards", "engine", "features", "modeler"):
+        for suffix in JDBC_URL_SERVICES:
             if database.endswith(suffix):
                 database = database[: -len(suffix)] + service
                 break
@@ -706,6 +720,9 @@ def handle_pull(args: argparse.Namespace) -> int:
 
 
 def handle_up(args: argparse.Namespace) -> int:
+    # install and target apply check before their own sequence of startup steps.
+    if not check_update_path(REPO_ROOT):
+        return 1
     names = shell_env_overrides(REPO_ROOT / ".env")
     if names:
         print("[! WARN] Shell environment overrides .env values")
@@ -809,10 +826,14 @@ def run_install(
     if active_target is None:
         print_no_active_installation_target()
         return 1
+    if not ensure_target_is_deployable(active_target):
+        return 1
 
     env_path = REPO_ROOT / ".env"
     if not env_path.exists():
         console.print_error("Run aurea init first.")
+        return 1
+    if not check_update_path(REPO_ROOT, active_target):
         return 1
 
     env_values = parse_env_file(env_path)
@@ -824,12 +845,10 @@ def run_install(
         except KeycloakBootstrapError as exc:
             console.print_error(str(exc))
             return 1
-    if "bpmn" in parse_compose_profiles(env_values.get("COMPOSE_PROFILES", "")):
+    if bpmn_enabled(env_values):
         try:
-            if ensure_engine_runtime_env_values(env_path, env_values):
-                env_values = parse_env_file(env_path)
-            if shared_features_target(REPO_ROOT):
-                ensure_project_migration_env_values(env_path, env_values)
+            ensure_engine_runtime_env_values(env_path, env_values)
+            ensure_project_migration_env_values(env_path, env_values)
         except (PostgresConfigError, BootstrapError) as exc:
             console.print_error(str(exc))
             return 1
@@ -840,15 +859,6 @@ def run_install(
         f"Base URL: {public_url}",
     ]
     install_log = _create_install_log(active_target, public_url, env_values)
-
-    try:
-        if "bpmn" in parse_compose_profiles(env_values.get("COMPOSE_PROFILES", "")):
-            ensure_engine_runtime_env_values(env_path, env_values)
-        env_values = parse_env_file(env_path)
-        install_log.add_secret(env_values.get("ENGINE_RUNTIME_DATABASE_PASSWORD"))
-    except (BootstrapError, PostgresConfigError) as exc:
-        _print_install_setup_failure(console, str(exc), install_log.path)
-        return 1
 
     ensure_docker_gid_in_env(env_path)
     env_values = parse_env_file(env_path)
@@ -873,7 +883,7 @@ def run_install(
 
     seed_result: SeedResult | None = None
     try:
-        postgres_plan = build_postgres_plan(env_values, services=INSTALL_POSTGRES_SERVICES, repo_root=REPO_ROOT)
+        postgres_plan = build_postgres_plan(env_values)
     except PostgresConfigError as exc:
         _print_install_setup_failure(console, str(exc), install_log.path)
         return 1
@@ -1077,21 +1087,18 @@ def run_install_subtasks(actions: list[Callable[[], int]]) -> int:
 
 
 def initialize_application_databases() -> int:
-    actions = [lambda: run_installation_migrations_barrier(REPO_ROOT)]
-    if shared_features_target(REPO_ROOT):
-        actions.append(lambda: run_features_access_bootstrap(REPO_ROOT))
-    return run_install_subtasks(actions)
+    return run_install_subtasks([
+        lambda: run_installation_migrations_barrier(REPO_ROOT),
+        lambda: run_features_access_bootstrap(REPO_ROOT),
+    ])
 
 
 def complete_installation(verbose: bool) -> int:
-    actions = []
-    if shared_features_target(REPO_ROOT):
-        actions.append(lambda: run_install_services(verbose=verbose, features_only=True))
-    actions.extend([
+    return run_install_subtasks([
+        lambda: run_install_services(verbose=verbose, features_only=True),
         finalize_installation,
         lambda: run_up(wait=True, wait_timeout=INSTALL_READY_TIMEOUT_SECONDS, verbose=verbose),
     ])
-    return run_install_subtasks(actions)
 
 
 def prepare_postgresql(
@@ -1336,8 +1343,7 @@ def run_install_preflight(repo_root: Path = REPO_ROOT) -> int:
             for name in missing_keys:
                 print(encryption_key_init_hint(name))
             other_missing = [name for name in validation.missing if name not in ENCRYPTION_KEYS]
-            repairable_services = ("admin", "dashboards", "engine", "features", "keycloak", "modeler")
-            missing_services = [service for service in repairable_services if any(name.startswith(f"{service.upper()}_") for name in other_missing)]
+            missing_services = [service for service in DATABASE_SERVICES if any(name.startswith(f"{service.upper()}_") for name in other_missing)]
             if missing_services:
                 print("Add only missing service values without replacing .env:")
                 for service in missing_services:

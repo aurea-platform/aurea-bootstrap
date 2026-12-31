@@ -13,29 +13,41 @@ import sys
 import tarfile
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Iterable, Sequence
+from typing import BinaryIO, Callable, Iterable, Sequence
 
 from .cli_ui import CliConsole, DIM_STYLE, InstallProgress, StepExecution, extract_warning_lines, redact_sensitive_output, report_step_message, step_reporting
 from .env_file import parse_env_file
-from .postgres_bootstrap import BootstrapError, run_psql
+from .postgres_bootstrap import (
+    FEATURES_FUNCTIONS,
+    VALID_IDENTIFIER,
+    BootstrapError,
+    render_engine_runtime_schema_grants_sql,
+    render_runtime_public_schema_grants_sql,
+    run_psql,
+)
 from .postgres_config import (
     DATABASE_SERVICES,
     MANAGED_POSTGRES_SERVICE,
+    OWNED_DATABASE_SERVICES,
+    RLS_DATABASE_SERVICES,
     PostgresConfigError,
     PostgresConnection,
     ServiceDatabaseConnection,
+    admin_connection_from_env,
+    bpmn_enabled,
     has_compose_managed_postgres,
     liquibase_connection_for_service,
-    maintenance_connection_from_env,
-    managed_admin_connection_from_env,
     service_connections_from_env,
 )
 from .process import REPO_ROOT
 from .redaction import redact
-from .targets import ActiveTarget, print_no_active_installation_target, read_active_target, target_display_path
+from .targets import (
+    TargetMetadata, ensure_target_is_deployable, print_no_active_installation_target,
+    read_active_target, target_display_path,
+)
 
 
 CONFIG_BACKUP_FILES = (
@@ -50,8 +62,8 @@ CONFIG_BACKUP_FILES = (
 DATABASE_DUMP_FORMAT = "postgresql-custom"
 DATABASE_DUMP_OPTIONS = {
     "format": "custom",
-    "no_owner": True,
-    "no_privileges": True,
+    "no_owner": False,
+    "no_privileges": False,
     "restore_tool": "pg_restore",
     "restore_clean": False,
     "if_exists": False,
@@ -68,7 +80,6 @@ SELECTED_VOLUME_SPECS = (
 )
 CHECKSUM_READ_CHUNK_SIZE = 1024 * 1024
 DATABASE_INFRASTRUCTURE_SCHEMAS = ("cron",)
-APPLICATION_DATABASE_SCHEMAS = ("public", "runtime")
 PROJECT_SCHEMA_PATTERN = r"^p_[a-z0-9_]{1,8}_[a-z2-7]{5}$"
 ENGINE_PROJECT_BACKUP_KEY = "engine_project_schema_backup"
 ENGINE_ROLE_VARIABLES = (
@@ -80,7 +91,7 @@ ENGINE_ROLE_VARIABLES = (
 FK_INTEGRITY_MAX_NOT_VALID_VIOLATIONS = 20
 FK_INTEGRITY_MAX_ORPHAN_VIOLATIONS = 20
 FK_INTEGRITY_ERROR_DISPLAY_LIMIT_PER_GROUP = 10
-BACKUP_DATABASE_SERVICES = [service for service in DATABASE_SERVICES if service != "features"]
+BACKUP_DATABASE_SERVICES = OWNED_DATABASE_SERVICES
 ARCHIVE_DATABASE_SERVICES = [*DATABASE_SERVICES, "notification"]
 
 
@@ -200,7 +211,20 @@ def run_backup_restore(options: RestoreOptions, repo_root: Path | None = None) -
     return 0
 
 
+def _backup_target(repo_root: Path, *, allow_target_mismatch: bool = False) -> TargetMetadata | None:
+    try:
+        target = read_active_target(repo_root)
+    except (OSError, UnicodeError) as exc:
+        if allow_target_mismatch:
+            return None
+        raise BackupError("cannot read the active installation target") from exc
+    if target is not None and not ensure_target_is_deployable(target, compose_path=repo_root / "compose.yaml"):
+        raise BackupError("active target is incompatible with this installer")
+    return target
+
+
 def restore_backup(options: RestoreOptions, repo_root: Path) -> RestorePlan:
+    active_target = _backup_target(repo_root, allow_target_mismatch=options.allow_target_mismatch)
     archive_path = options.archive_path if options.archive_path.is_absolute() else repo_root / options.archive_path
     if not archive_path.is_file():
         raise BackupError(f"backup archive was not found: {archive_path}")
@@ -208,13 +232,6 @@ def restore_backup(options: RestoreOptions, repo_root: Path) -> RestorePlan:
     with tempfile.TemporaryDirectory(prefix=".aurea-restore-", dir=repo_root / ".aurea" if (repo_root / ".aurea").is_dir() else None) as temp_name:
         verified = _extract_verified_backup(archive_path, Path(temp_name), options)
         plan = verified.plan
-        try:
-            active_target = read_active_target(repo_root)
-        except (OSError, UnicodeError):
-            # Target reporting must not defeat the existing explicit bypass.
-            if not options.allow_target_mismatch:
-                raise
-            active_target = None
         _print_restore_plan(plan, options, verified.manifest, active_target)
         _check_restore_target(active_target, plan.target_path, options)
         _check_restore_running_services(repo_root, options, plan)
@@ -227,7 +244,7 @@ def restore_backup(options: RestoreOptions, repo_root: Path) -> RestorePlan:
 
 def create_backup(options: BackupOptions, repo_root: Path) -> BackupResult:
     sections = _resolve_sections(options)
-    target = read_active_target(repo_root)
+    target = _backup_target(repo_root)
     if target is None:
         print_no_active_installation_target()
         raise BackupError("active installation target is required")
@@ -278,7 +295,9 @@ def create_backup(options: BackupOptions, repo_root: Path) -> BackupResult:
                 _estimate_database_sizes(repo_root, database_connections, command_env, runtime)
 
         def write_metadata() -> None:
-            _write_manifest(staging_dir, created_at, target, sections, warnings, runtime.get(ENGINE_PROJECT_BACKUP_KEY))
+            roles = {db.service: _database_roles(db.service, env_values) for db in database_connections
+                     if db.service != "engine" or ENGINE_PROJECT_BACKUP_KEY not in runtime}
+            _write_manifest(staging_dir, created_at, target, sections, warnings, roles, runtime.get(ENGINE_PROJECT_BACKUP_KEY))
             _write_checksums(staging_dir)
             report_step_message("Manifest and checksums are ready.")
 
@@ -501,42 +520,25 @@ def _estimate_database_sizes(
         report_step_message("Database size estimates are unavailable; backup will continue without them.")
 
 
+def _pg_client(tool: str, connection: PostgresConnection | None = None) -> list[str]:
+    command = ["docker", "compose", "run", "--rm", "--no-deps", "-T"]
+    if connection:
+        command.extend([
+            "-e", f"PGHOST={connection.host}", "-e", f"PGPORT={connection.port}",
+            "-e", f"PGDATABASE={connection.database}", "-e", f"PGUSER={connection.username}",
+            "-e", "PGPASSWORD", "-e", "PGSSLMODE=disable", "-e", "PGCONNECT_TIMEOUT=20",
+        ])
+    return [*command, "--entrypoint", tool, "aurea-postgresql-client"]
+
+
 def _estimate_database_size(repo_root: Path, service: ServiceDatabaseConnection, command_env: dict[str, str]) -> int | None:
     connection = service.connection
-    command = [
-        "docker",
-        "compose",
-        "run",
-        "--rm",
-        "--no-deps",
-        "-e",
-        f"PGHOST={connection.host}",
-        "-e",
-        f"PGPORT={connection.port}",
-        "-e",
-        f"PGDATABASE={connection.database}",
-        "-e",
-        f"PGUSER={connection.username}",
-        "-e",
-        f"PGPASSWORD={connection.password}",
-        "-e",
-        "PGSSLMODE=disable",
-        "-e",
-        "PGCONNECT_TIMEOUT=10",
-        "--entrypoint",
-        "psql",
-        "aurea-postgresql-client",
-        "--no-align",
-        "--tuples-only",
-        "--quiet",
-        "--command",
-        "select pg_database_size(current_database())",
-    ]
+    command = [*_pg_client("psql", connection), "-XqAtc", "select pg_database_size(current_database())"]
     try:
         completed = subprocess.run(
             command,
             cwd=repo_root,
-            env=command_env,
+            env=dict(command_env, PGPASSWORD=connection.password),
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
@@ -582,26 +584,36 @@ def _backup_database_service(
     dump_service = liquibase_connection_for_service(env_values, service)
     projects = _read_project_schema_owners(repo_root, dump_service) if service.service == "engine" else {}
     if projects:
-        _backup_engine_with_projects(repo_root, dump_service, destination, env_values, command_env, warnings,
-                                     exclude_large_objects, runtime, projects)
-        return
+        if exclude_large_objects:
+            raise BackupError("--exclude-large-objects is not supported for Engine backups containing project schemas.")
+        roles = _database_roles("engine", env_values, projects=True)
+        if any(owner != roles["ENGINE_PROJECT_MIGRATION_USERNAME"] for owner in projects.values()):
+            raise BackupError("Project schemas must be owned by the configured migration login.")
+        dump_service = _maintenance_service(service, env_values, required=True)
+        if not _database_json_query(repo_root, dump_service,
+                "select to_json(rolsuper or rolbypassrls) from pg_roles where rolname = current_user"):
+            raise BackupError("Engine backup with project schemas requires maintenance access that bypasses RLS.")
+        _check_project_schema_infrastructure(repo_root, dump_service)
+        runtime[ENGINE_PROJECT_BACKUP_KEY] = roles
+        warnings.append("database-dump-used-admin-connection:engine")
     _check_database_foreign_key_integrity(repo_root, dump_service, command_env)
     try:
         _run_pg_dump(repo_root, dump_service, destination, command_env, exclude_large_objects=exclude_large_objects)
-        if exclude_large_objects:
-            warnings.append(f"database-large-objects-excluded:{service.service}")
     except BackupError as exc:
-        if not _is_database_permission_error(str(exc)):
+        if projects or not _is_database_permission_error(str(exc)):
             raise
-        admin_connection = _admin_connection_for_backup(env_values)
-        if admin_connection is None:
+        admin_service = _maintenance_service(dump_service, env_values)
+        if admin_service == dump_service:
             raise
         warnings.append(f"database-dump-used-admin-connection:{service.service}")
         report_step_message("Service user cannot read all database objects; retrying with admin/maintenance credentials.")
-        admin_service = _service_with_admin_connection(service, admin_connection)
-        _run_pg_dump(repo_root, admin_service, destination, command_env, exclude_large_objects=False)
-    if service.service == "engine" and _project_schemas_from_toc(_pg_restore_toc_list(repo_root, dump_service, destination, command_env)):
-        raise BackupError("Project schemas appeared during Engine backup. Stop application services and retry the backup.")
+        _run_pg_dump(repo_root, admin_service, destination, command_env, exclude_large_objects=exclude_large_objects)
+    if exclude_large_objects:
+        warnings.append(f"database-large-objects-excluded:{service.service}")
+    if service.service == "engine":
+        toc = _pg_restore_toc_list(repo_root, dump_service, destination, command_env)
+        if set(projects) != _project_schemas(_schemas_from_toc(toc)):
+            raise BackupError("Project schema inventory changed during Engine backup. Stop application services and retry.")
     report_step_message(f"Custom dump size: {_format_bytes(destination.stat().st_size)}.")
 
 
@@ -642,47 +654,51 @@ def _check_project_schema_infrastructure(repo_root: Path, service: ServiceDataba
         raise BackupError("Project schemas containing foreign tables or extension objects require a DBA-managed backup/restore.")
 
 
-def _engine_maintenance_service(service: ServiceDatabaseConnection, env_values: dict[str, str]) -> ServiceDatabaseConnection:
-    maintenance = _admin_connection_for_backup(env_values)
+def _maintenance_service(service: ServiceDatabaseConnection, env_values: dict[str, str], *, required: bool = False) -> ServiceDatabaseConnection:
+    try:
+        maintenance = admin_connection_from_env(env_values)
+    except PostgresConfigError:
+        if required:
+            raise
+        return service
     if maintenance is None:
-        raise BackupError("Engine backup/restore with project schemas requires PostgreSQL maintenance credentials. "
-                          "Configure maintenance access or ask the DBA to perform the operation.")
+        if required:
+            raise BackupError("Engine backup/restore with project schemas requires PostgreSQL maintenance credentials. "
+                              "Configure maintenance access or ask the DBA to perform the operation.")
+        return service
     if (maintenance.host, maintenance.port) != (service.connection.host, service.connection.port):
-        raise BackupError("PostgreSQL maintenance connection does not point to the Engine database server.")
-    return _service_with_admin_connection(service, maintenance)
+        raise BackupError(f"PostgreSQL maintenance connection does not point to the {service.service} database server.")
+    return replace(service, connection=replace(maintenance, database=service.connection.database))
 
 
-def _configured_engine_roles(env_values: dict[str, str]) -> dict[str, str]:
-    roles = {key: env_values.get(key, "") for key in ENGINE_ROLE_VARIABLES}
-    if not all(roles.values()) or len(set(roles.values())) != len(roles):
-        raise BackupError("Engine project backup/restore requires distinct, configured Engine, runtime, Features and migration roles.")
+def _database_roles(service: str, values: dict[str, str], *, projects: bool = False) -> dict[str, str]:
+    if service == "engine":
+        roles = {key: values[key] for key in ENGINE_ROLE_VARIABLES if values.get(key)}
+        if not projects:
+            roles.pop("ENGINE_PROJECT_MIGRATION_USERNAME", None)
+        elif len(set(roles.values())) != len(ENGINE_ROLE_VARIABLES):
+            raise BackupError("Engine project backup/restore requires distinct, configured Engine, runtime, Features and migration roles.")
+        return roles
+    login = f"{service.upper()}_DATABASE_USERNAME"
+    roles = {login: values.get(login, "")}
+    if service in RLS_DATABASE_SERVICES:
+        owner = f"{service.upper()}_LIQUIBASE_USER"
+        roles[owner] = values.get(owner) or roles[login]
     return roles
 
 
-def _backup_engine_with_projects(
-    repo_root: Path, service: ServiceDatabaseConnection, destination: Path, env_values: dict[str, str],
-    command_env: dict[str, str], warnings: list[str], exclude_large_objects: bool, runtime: dict[str, object],
-    projects: dict[str, str],
-) -> None:
-    if exclude_large_objects:
-        raise BackupError("--exclude-large-objects is not supported for Engine backups containing project schemas.")
-    roles = _configured_engine_roles(env_values)
-    maintenance = _engine_maintenance_service(service, env_values)
-    if not _database_json_query(repo_root, maintenance,
-            "select to_json(rolsuper or rolbypassrls) from pg_roles where rolname = current_user"):
-        raise BackupError("Engine backup with project schemas requires maintenance access that bypasses RLS.")
-    if any(owner != roles["ENGINE_PROJECT_MIGRATION_USERNAME"] for owner in projects.values()):
-        raise BackupError("Project schemas must be owned by the configured migration login.")
-    _check_project_schema_infrastructure(repo_root, maintenance)
-    report_step_message("Backing up Engine and project schemas with ownership and ACLs using maintenance credentials.")
-    _check_database_foreign_key_integrity(repo_root, maintenance, command_env)
-    _run_pg_dump(repo_root, maintenance, destination, command_env, exclude_large_objects=False, preserve_roles=True)
-    if set(projects) != _project_schemas_from_toc(_pg_restore_toc_list(repo_root, maintenance, destination, command_env)):
-        raise BackupError("Project schema inventory changed during Engine backup. Stop application services and retry.")
-    # Presence of this per-dump entry means that the Engine archive retains owners and ACLs.
-    runtime[ENGINE_PROJECT_BACKUP_KEY] = roles
-    warnings.append("database-dump-used-admin-connection:engine")
-    report_step_message(f"Custom dump size: {_format_bytes(destination.stat().st_size)}.")
+def _role_mapping(source: object, target: dict[str, str]) -> dict[str, str]:
+    if not isinstance(source, dict) or not source or not source.keys() <= target.keys():
+        raise BackupError("Missing or incompatible database role configuration. Check the backup and target .env.")
+    for key, name in (*source.items(), *target.items()):
+        if not isinstance(name, str) or not VALID_IDENTIFIER.fullmatch(name) or len(name) > 63:
+            raise BackupError(f"Invalid database role name for {key}.")
+    mapping = {}
+    for key, old in source.items():
+        new = target[key]
+        if mapping.setdefault(old, new) != new or len(set(mapping.values())) != len(mapping):
+            raise BackupError("Cannot merge or split PostgreSQL roles during restore.")
+    return {old: new for old, new in mapping.items() if old != new}
 
 
 def _database_size_estimate(service_name: str, runtime: dict[str, object]) -> int | None:
@@ -732,43 +748,12 @@ def _database_foreign_key_integrity_violations(
     command_env: dict[str, str],
 ) -> list[_ForeignKeyIntegrityViolation]:
     connection = service.connection
-    command = [
-        "docker",
-        "compose",
-        "run",
-        "--rm",
-        "--no-deps",
-        "-e",
-        f"PGHOST={connection.host}",
-        "-e",
-        f"PGPORT={connection.port}",
-        "-e",
-        f"PGDATABASE={connection.database}",
-        "-e",
-        f"PGUSER={connection.username}",
-        "-e",
-        f"PGPASSWORD={connection.password}",
-        "-e",
-        "PGSSLMODE=disable",
-        "-e",
-        "PGCONNECT_TIMEOUT=20",
-        "--entrypoint",
-        "psql",
-        "aurea-postgresql-client",
-        "--no-align",
-        "--tuples-only",
-        "--quiet",
-        "--set",
-        "ON_ERROR_STOP=1",
-        "--field-separator",
-        "	",
-        "--command",
-        _foreign_key_integrity_check_sql(),
-    ]
+    command = [*_pg_client("psql", connection), "-XqAt", "-v", "ON_ERROR_STOP=1", "-F", "\t",
+               "-c", _foreign_key_integrity_check_sql()]
     completed = subprocess.run(
         command,
         cwd=repo_root,
-        env=command_env,
+        env=dict(command_env, PGPASSWORD=connection.password),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -1037,88 +1022,21 @@ def _run_pg_dump(
     command_env: dict[str, str],
     *,
     exclude_large_objects: bool,
-    preserve_roles: bool = False,
 ) -> None:
     connection = service.connection
-    command = [
-        "docker",
-        "compose",
-        "run",
-        "--rm",
-        "--no-deps",
-        "-e",
-        f"PGHOST={connection.host}",
-        "-e",
-        f"PGPORT={connection.port}",
-        "-e",
-        f"PGDATABASE={connection.database}",
-        "-e",
-        f"PGUSER={connection.username}",
-        "-e",
-        f"PGPASSWORD={connection.password}",
-        "-e",
-        "PGSSLMODE=disable",
-        "-e",
-        "PGCONNECT_TIMEOUT=20",
-        "--entrypoint",
-        "pg_dump",
-        "aurea-postgresql-client",
-        "--host",
-        connection.host,
-        "--port",
-        str(connection.port),
-        "--username",
-        connection.username,
-        "--dbname",
-        connection.database,
-        "--format=custom",
-    ]
-    if not preserve_roles:
-        command.extend(["--no-owner", "--no-privileges"])
+    command = [*_pg_client("pg_dump", connection), "--format=custom"]
     if exclude_large_objects:
         command.append("--no-large-objects")
     for schema in DATABASE_INFRASTRUCTURE_SCHEMAS:
         command.append(f"--exclude-schema={schema}")
     with destination.open("wb") as output:
-        completed = subprocess.run(command, cwd=repo_root, env=command_env, stdout=output, stderr=subprocess.PIPE, text=True)
+        completed = subprocess.run(command, cwd=repo_root, env=dict(command_env, PGPASSWORD=connection.password),
+                                   stdout=output, stderr=subprocess.PIPE, text=True)
     if completed.returncode != 0:
         destination.unlink(missing_ok=True)
         raise BackupError(
             f"database dump failed for {service.service}: {_redact(completed.stderr.strip(), [connection.password]) or 'unknown error'}"
         )
-
-def _admin_connection_for_backup(env_values: dict[str, str]) -> PostgresConnection | None:
-    if has_compose_managed_postgres(env_values):
-        try:
-            return managed_admin_connection_from_env(env_values)
-        except PostgresConfigError:
-            return None
-
-    maintenance_names = (
-        "AUREA_POSTGRES_MAINTENANCE_URL",
-        "AUREA_POSTGRES_MAINTENANCE_USERNAME",
-        "AUREA_POSTGRES_MAINTENANCE_PASSWORD",
-    )
-    if not any(env_values.get(name) for name in maintenance_names):
-        return None
-    try:
-        return maintenance_connection_from_env(env_values)
-    except PostgresConfigError:
-        return None
-
-
-def _service_with_admin_connection(service: ServiceDatabaseConnection, admin_connection: PostgresConnection) -> ServiceDatabaseConnection:
-    return ServiceDatabaseConnection(
-        service=service.service,
-        jdbc_url=service.jdbc_url,
-        connection=PostgresConnection(
-            host=admin_connection.host,
-            port=admin_connection.port,
-            database=service.connection.database,
-            username=admin_connection.username,
-            password=admin_connection.password,
-        ),
-    )
 
 
 def _is_large_object_permission_error(message: str) -> bool:
@@ -1469,13 +1387,14 @@ def _normalize_restore_names(kind: str, names: Sequence[str], supported: Sequenc
 
 
 def _filter_inventory_databases(databases: Sequence[tuple[str, str]], options: RestoreOptions) -> list[tuple[str, str]]:
-    selected = _normalize_restore_names("database", options.databases, DATABASE_SERVICES)
+    selected = _normalize_restore_names("database", options.databases, BACKUP_DATABASE_SERVICES)
     if not selected:
-        current = [item for item in databases if item[0] in DATABASE_SERVICES]
+        current = [item for item in databases if item[0] in BACKUP_DATABASE_SERVICES]
         if databases and not current:
             raise BackupError("backup contains only retired database services; restore these dumps manually if needed")
-        if len(current) != len(databases):
-            print("Skipping retired notification database dump; the backup archive is unchanged.")
+        for service, _ in databases:
+            if service not in BACKUP_DATABASE_SERVICES:
+                print(f"Skipping retired {service} database dump; the backup archive is unchanged.")
         return current
     available = {service for service, _relative_path in databases}
     missing = [service for service in selected if service not in available]
@@ -1566,7 +1485,7 @@ def _manifest_target_path(manifest: dict[str, object]) -> str:
     name = raw_target.get("name")
     if not isinstance(kind, str) or not isinstance(name, str) or not kind or not name:
         raise BackupError("backup manifest has invalid target")
-    return target_display_path(ActiveTarget(kind=kind, name=name, bundle=str(raw_target.get("bundle") or "unknown")))
+    return target_display_path(TargetMetadata(kind=kind, name=name, bundle=str(raw_target.get("bundle") or "unknown")))
 
 
 def _numbered_release(value: object) -> str | None:
@@ -1575,7 +1494,7 @@ def _numbered_release(value: object) -> str | None:
     return None
 
 
-def _target_release(target: ActiveTarget) -> str | None:
+def _target_release(target: TargetMetadata) -> str | None:
     return _numbered_release(target.name) if target.kind == "release" else None
 
 
@@ -1583,7 +1502,7 @@ def _print_restore_plan(
     plan: RestorePlan,
     options: RestoreOptions,
     manifest: dict[str, object],
-    active_target: ActiveTarget | None,
+    active_target: TargetMetadata | None,
 ) -> None:
     backup_release = _numbered_release(manifest.get("aurea_release"))
     backup_target = plan.target_path
@@ -1629,7 +1548,7 @@ def _format_service_list(services: Sequence[str], limit: int = 8) -> str:
     return f"{preview}{suffix}"
 
 
-def _check_restore_target(active_target: ActiveTarget | None, backup_path: str, options: RestoreOptions) -> None:
+def _check_restore_target(active_target: TargetMetadata | None, backup_path: str, options: RestoreOptions) -> None:
     console = _restore_console(options)
     active_path = target_display_path(active_target) if active_target else None
     if options.allow_target_mismatch:
@@ -1854,11 +1773,7 @@ def _restore_database_service(
     service = liquibase_connection_for_service(env_values, service)
     dump_path = payload_dir / relative_path
     report_step_message(f"Source: {relative_path}.")
-    if service_name == "engine":
-        _run_pg_restore(repo_root, service, dump_path, command_env, env_values=env_values,
-                        project_backup=manifest.get(ENGINE_PROJECT_BACKUP_KEY))
-    else:
-        _run_pg_restore(repo_root, service, dump_path, command_env)
+    _run_pg_restore(repo_root, service, dump_path, command_env, env_values, manifest)
 
 
 def _ensure_database_restore_prerequisites(repo_root: Path, env_values: dict[str, str], command_env: dict[str, str]) -> None:
@@ -1876,96 +1791,112 @@ def _ensure_database_restore_prerequisites(repo_root: Path, env_values: dict[str
 
 
 def _schemas_from_toc(toc_list: str) -> set[str]:
-    return {
-        entry["schema"]
-        for line in toc_list.splitlines()
-        if not line.lstrip().startswith(";")
-        and (entry := _parse_pg_restore_toc_line(line))
-        and entry["description"] == "SCHEMA" and entry["schema"]
-    }
+    return {name.strip('"') for name in re.findall(_TOC_PREFIX + r"SCHEMA - (\S+)", toc_list, re.M)}
 
 
-def _project_schemas_from_toc(toc_list: str) -> set[str]:
-    return {schema for schema in _schemas_from_toc(toc_list) if re.fullmatch(PROJECT_SCHEMA_PATTERN, schema)}
+def _project_schemas(schemas: Iterable[str]) -> set[str]:
+    return {schema for schema in schemas if re.fullmatch(PROJECT_SCHEMA_PATTERN, schema)}
 
 
 def _validate_project_restore(
-    repo_root: Path, service: ServiceDatabaseConnection, env_values: dict[str, str],
-    project_backup: object, projects: set[str],
-) -> tuple[ServiceDatabaseConnection, set[str]]:
-    if project_backup is None:
-        raise BackupError("Engine dump contains project schemas without ownership/ACL metadata. Use a role-preserving backup.")
-    roles = _configured_engine_roles(env_values)
-    if roles != project_backup:
-        raise BackupError("Engine database role names differ from the backup. Configure the original role names before restore.")
-    maintenance = _engine_maintenance_service(service, env_values)
-    state = _database_json_query(repo_root, maintenance, f"""
+    repo_root: Path, service: ServiceDatabaseConnection, roles: dict[str, str],
+    projects: set[str], existing: dict[str, str],
+) -> None:
+    state = _database_json_query(repo_root, service, f"""
         select json_build_object(
             'superuser', (select rolsuper from pg_roles where rolname = current_user),
             'missing_roles', (select coalesce(json_agg(name), '[]'::json)
                 from unnest({_sql_text_array(list(roles.values()))}) as required(name)
-                where not exists (select 1 from pg_roles where rolname = required.name)),
-            'schemas', (select coalesce(json_agg(nspname), '[]'::json) from pg_namespace)
+                where not exists (select 1 from pg_roles where rolname = required.name))
         )
     """)
     if not state["superuser"]:
         raise BackupError("Engine restore with project schemas requires a PostgreSQL superuser. Ask the DBA to restore the backup.")
     if state["missing_roles"]:
         raise BackupError("Required PostgreSQL roles are missing before Engine restore: " + ", ".join(sorted(state["missing_roles"])))
-    existing = _read_project_schema_owners(repo_root, maintenance)
     if set(existing) - projects:
         raise BackupError("Target Engine database contains project schemas absent from the backup. "
                           "Ask the DBA to review/remove the extra schemas before restore.")
     if any(owner != roles["ENGINE_PROJECT_MIGRATION_USERNAME"] for owner in existing.values()):
         raise BackupError("Existing project schema ownership is incompatible with restore. Ask the DBA to review it.")
-    _check_project_schema_infrastructure(repo_root, maintenance)
-    return maintenance, set(state["schemas"])
+    _check_project_schema_infrastructure(repo_root, service)
 
 
 def _run_pg_restore(
     repo_root: Path, service: ServiceDatabaseConnection, dump_path: Path, command_env: dict[str, str],
-    *, env_values: dict[str, str] | None = None, project_backup: object = None,
+    env_values: dict[str, str], manifest: dict[str, object],
 ) -> None:
+    name = service.service
+    owner = service.connection.username
     toc_list = _pg_restore_toc_list(repo_root, service, dump_path, command_env)
-    application_schemas = _application_schemas_from_toc_list(toc_list)
-    recreate_schemas = None
-    migration_role = None
-    if service.service == "engine":
-        projects = _project_schemas_from_toc(toc_list)
+    declared = _schemas_from_toc(toc_list)
+    projects = _project_schemas(declared) if name == "engine" else set()
+    project_backup = manifest.get(ENGINE_PROJECT_BACKUP_KEY) if name == "engine" else None
+    if projects and (not isinstance(project_backup, dict) or set(project_backup) != set(ENGINE_ROLE_VARIABLES)):
+        raise BackupError("Engine dump contains project schemas without ownership/ACL metadata. Use a role-preserving backup.")
+    roles = _database_roles(name, env_values, projects=bool(projects))
+    sources = manifest.get("database_roles", {})
+    if not isinstance(sources, dict):
+        raise BackupError("Invalid database role metadata.")
+    source = project_backup if projects else sources.get(name)
+    options = manifest.get("database_dump_options")
+    legacy = not projects and isinstance(options, dict) and options.get("no_privileges") is True
+    if legacy and source is None:
+        config = dump_path.parent.parent / "config" / ".env"
+        if config.is_file():
+            source = _database_roles(name, parse_env_file(config))
+    mapping = _role_mapping(source if source is not None else roles, roles)
+    exclude_los = f"database-large-objects-excluded:{name}" in manifest.get("warnings", [])
+    lo_roles = [] if exclude_los else sorted(set(roles.values()))
+    if projects:
+        service = _maintenance_service(service, env_values, required=True)
+    state = _database_json_query(repo_root, service, f"""
+        select json_build_object(
+            'schemas', (select json_object_agg(nspname, pg_get_userbyid(nspowner)) from pg_namespace),
+            'other_los', exists(select from pg_largeobject_metadata m join pg_roles r on r.oid = m.lomowner
+                                where r.rolname <> current_user and r.rolname = any({_sql_text_array(lo_roles)})))
+    """)
+    existing = set(state["schemas"])
+    if name == "engine":
+        current = {s: state["schemas"][s] for s in _project_schemas(existing)}
         if projects:
-            values = env_values or {}
-            service, existing = _validate_project_restore(repo_root, service, values, project_backup, projects)
-            migration_role = values["ENGINE_PROJECT_MIGRATION_USERNAME"]
-            declared = _schemas_from_toc(toc_list)
-            # Include empty project schemas and any declared base schema.
-            selected = set(application_schemas) | projects
-            if "runtime" not in declared and "runtime" not in existing:
-                selected.discard("runtime")
-            if "aurea" in declared:
-                selected.add("aurea")
-            application_schemas = tuple(sorted(selected))
-            # Existing platform/integration schemas keep their installation-level ACLs and owners.
-            # Missing schemas and recreated project schemas are created by pg_restore itself.
-            recreate_schemas = projects | ((selected - existing) & declared)
-            if selected - existing - recreate_schemas:
-                raise BackupError("Required base schemas are missing. Prepare the Engine database before restore.")
+            _validate_project_restore(repo_root, service, roles, projects, current)
         elif project_backup is not None:
             raise BackupError("Role-preserving Engine backup metadata has no matching project schemas in the dump.")
-        elif env_values is not None and _read_project_schema_owners(repo_root, service):
+        elif current:
             raise BackupError("Target Engine database has project schemas but the backup does not. "
                               "Ask the DBA to review/remove those schemas before restoring the older backup.")
-    report_step_message(f"Using database user {service.connection.username}.")
-    filtered_list, skipped = _filter_pg_restore_toc_list(toc_list, application_schemas, recreate_schemas=recreate_schemas)
+    selected = _application_schemas_from_toc_list(toc_list) | projects
+    if "runtime" in declared or "runtime" in existing:
+        selected.add("runtime")
+    if name == "engine" and "aurea" in declared:
+        selected.add("aurea")
+    recreate = projects | (selected - existing)
+    if recreate - declared:
+        raise BackupError("Required base schemas are missing. Prepare the target database before restore.")
+    filtered_list, skipped = _filter_pg_restore_toc_list(toc_list, selected, recreate_schemas=recreate)
     if skipped:
         report_step_message(f"Skipping {skipped} PostgreSQL infrastructure/external object(s) from archive TOC.")
-    report_step_message(
-        ("Restoring schemas with recorded owners and ACLs in one transaction: " if recreate_schemas is not None
-         else "Pre-cleaning service-owned objects in restore schema(s): ")
-        + ", ".join(application_schemas)
-        + "."
-    )
-    _run_pg_restore_with_list(repo_root, service, dump_path, filtered_list, application_schemas, command_env,
-                              recreate_schemas=recreate_schemas, migration_role=migration_role)
+    # A custom archive retains owners even when old pg_dump versions were passed --no-owner.
+    owners = {line.rsplit(" ", 1)[-1] for line in filtered_list.splitlines()
+              if _TOC_APPLICATION.match(line) or _TOC_OWNER.match(line)}
+    owners.discard("")
+    # On a shared cluster the source logins may still exist. Never give them
+    # ownership of another installation's data by guessing their target roles.
+    if legacy and source is None and owners - set(roles.values()):
+        raise BackupError("Legacy backup has unrecognized owners and no source .env. "
+                          "Use the original role names or ask the DBA to map ownership.")
+    if not projects and (state["other_los"] or any(mapping.get(r, r) != owner for r in owners)):
+        service = _maintenance_service(service, env_values)
+    report_step_message(f"Restoring {', '.join(sorted(selected))} in one transaction as {service.connection.username}.")
+    preclean = _preclean_sql(sorted(selected - recreate), sorted(projects), owner if not legacy else None, lo_roles)
+    post = ""
+    if projects:
+        post = _project_restore_check_sql(roles["ENGINE_PROJECT_MIGRATION_USERNAME"])
+    elif legacy:
+        print("Warning: this backup omitted ACLs. Restoring standard Aurea grants only; review custom privileges.")
+        post = _legacy_grants_sql(name, owner, env_values, selected, exclude_los)
+    _run_pg_restore_with_list(repo_root, service, dump_path, filtered_list, command_env, preclean, post, mapping)
 
 
 def _pg_restore_toc_list(
@@ -1974,17 +1905,7 @@ def _pg_restore_toc_list(
     dump_path: Path,
     command_env: dict[str, str],
 ) -> str:
-    command = [
-        "docker",
-        "compose",
-        "run",
-        "--rm",
-        "--no-deps",
-        "--entrypoint",
-        "pg_restore",
-        "aurea-postgresql-client",
-        "--list",
-    ]
+    command = [*_pg_client("pg_restore"), "--list"]
     with dump_path.open("rb") as input_file:
         completed = subprocess.run(
             command,
@@ -2005,13 +1926,16 @@ def _pg_restore_toc_list(
 
 
 def _filter_pg_restore_toc_list(
-    toc_list: str, application_schemas: Sequence[str] | None = None, *, recreate_schemas: set[str] | None = None,
+    toc_list: str, application_schemas: Iterable[str] | None = None, *, recreate_schemas: set[str] | None = None,
 ) -> tuple[str, int]:
-    selected_schemas = {schema.lower() for schema in (application_schemas or _application_schemas_from_toc_list(toc_list))}
+    selected_schemas = set(application_schemas or _application_schemas_from_toc_list(toc_list))
+    recreate = recreate_schemas or set()
+    # pg_dump labels a foreign table's grants as "ACL <schema> TABLE <name>".
+    foreign = set(re.findall(_TOC_PREFIX + r"FOREIGN TABLE (\S+) (\S+)", toc_list, re.M))
     filtered: list[str] = []
     skipped = 0
     for raw_line in toc_list.splitlines():
-        if _should_skip_pg_restore_toc_line(raw_line, selected_schemas, recreate_schemas=recreate_schemas):
+        if _should_skip_pg_restore_toc_line(raw_line, selected_schemas, recreate, foreign):
             filtered.append(f"; skipped by aurea backup restore: {raw_line}")
             skipped += 1
         else:
@@ -2019,178 +1943,45 @@ def _filter_pg_restore_toc_list(
     return "\n".join(filtered) + ("\n" if filtered else ""), skipped
 
 
-def _application_schemas_from_toc_list(toc_list: str) -> tuple[str, ...]:
-    schemas: set[str] = set(APPLICATION_DATABASE_SCHEMAS)
-    for raw_line in toc_list.splitlines():
-        stripped = raw_line.strip()
-        if not stripped or stripped.startswith(";"):
-            continue
-        entry = _parse_pg_restore_toc_line(stripped)
-        if not entry:
-            continue
-        schema = entry["schema"]
-        if not schema:
-            continue
-        if _is_application_restore_entry(stripped, entry):
-            schemas.add(schema)
-    return tuple(sorted(schemas, key=lambda value: (value not in APPLICATION_DATABASE_SCHEMAS, value)))
+# pg_restore --list: dump_id; catalog_oid object_oid DESCRIPTION namespace tag owner.
+# Anchor descriptions at the start; "server" and "keycloak" can also be table or role names.
+_TOC_PREFIX = r"^\s*\d+;\s+\d+\s+\d+\s+"
+_TOC_APPLICATION = re.compile(_TOC_PREFIX + (
+    r"(?:TABLE DATA|MATERIALIZED VIEW(?: DATA)?|(?:FK )?CONSTRAINT|INDEX|TRIGGER|RULE|"
+    r"SEQUENCE(?: OWNED BY| SET)?|TABLE|VIEW|FUNCTION|PROCEDURE|ROUTINE|TYPE|DOMAIN|POLICY|ROW SECURITY) (\S+)"
+))
+_TOC_METADATA = r"(?:ACL|COMMENT|SECURITY LABEL)"
+_TOC_INFRASTRUCTURE = re.compile(
+    _TOC_PREFIX + rf"(?:{_TOC_METADATA} \S+ )?"
+    r"(?:DATABASE(?: PROPERTIES)?|EXTENSION|FOREIGN DATA WRAPPER|(?:FOREIGN )?SERVER|USER MAPPING|FOREIGN TABLE) "
+)
+_TOC_SCHEMA = re.compile(_TOC_PREFIX + rf"(?:SCHEMA - |{_TOC_METADATA} - SCHEMA )(\S+)")
+_TOC_OWNER = re.compile(_TOC_PREFIX + r"(?:SCHEMA|BLOB(?: METADATA)?) - ")
+_TOC_OBJECT_ACL = re.compile(_TOC_PREFIX + rf"(?:DEFAULT ACL|{_TOC_METADATA}) (\S+)")
+_TOC_TABLE_METADATA = re.compile(_TOC_PREFIX + rf"{_TOC_METADATA} (\S+) TABLE (\S+)")
 
 
-def _is_application_restore_entry(line: str, entry: dict[str, str | None]) -> bool:
-    normalized = re.sub(r"\s+", " ", line)
-    upper = normalized.upper()
-    if _toc_has_description(upper, "EXTENSION"):
-        return False
-    if _toc_has_description(upper, "FOREIGN DATA WRAPPER"):
-        return False
-    if _toc_has_description(upper, "SERVER"):
-        return False
-    if _toc_has_description(upper, "USER MAPPING"):
-        return False
-    if _toc_has_description(upper, "FOREIGN TABLE"):
-        return False
-    description = entry.get("description")
-    if description in {"SCHEMA", "ACL", "DEFAULT ACL", "COMMENT"}:
-        return False
-    return entry.get("schema") is not None
+def _application_schemas_from_toc_list(toc_list: str) -> set[str]:
+    return {"public"} | {entry[1].strip('"') for line in toc_list.splitlines()
+                         if (entry := _TOC_APPLICATION.match(line))}
 
 
-def _should_skip_pg_restore_toc_line(line: str, selected_schemas: set[str], *, recreate_schemas: set[str] | None = None) -> bool:
-    stripped = line.strip()
-    if not stripped or stripped.startswith(";"):
-        return False
-    entry = _parse_pg_restore_toc_line(stripped)
-    normalized = re.sub(r"\s+", " ", stripped)
-    upper = normalized.upper()
-
-    if _toc_has_description(upper, "EXTENSION"):
+def _should_skip_pg_restore_toc_line(
+    line: str, selected_schemas: set[str], recreate_schemas: set[str], foreign: set[tuple[str, str]],
+) -> bool:
+    if _TOC_INFRASTRUCTURE.match(line):
         return True
-    if _toc_has_description(upper, "FOREIGN DATA WRAPPER"):
+    if (table := _TOC_TABLE_METADATA.match(line)) and table.groups() in foreign:
         return True
-    if _toc_has_description(upper, "SERVER"):
-        return True
-    if _toc_has_description(upper, "USER MAPPING"):
-        return True
-    if _toc_has_description(upper, "FOREIGN TABLE"):
-        return True
-
-    schema = entry["schema"] if entry else None
-    if recreate_schemas is not None:
-        if entry and entry["description"] == "SCHEMA":
-            return schema not in recreate_schemas
-        # Schema ACL/COMMENT entries have "-" as their namespace in the TOC.
-        schema_entry = re.search(r"\b(?:ACL|COMMENT|SECURITY LABEL) - SCHEMA (\S+)", normalized)
-        if schema_entry:
-            # Only restore schema-level ACL/comments on schemas created by this restore.
-            return schema_entry.group(1).strip('"') not in recreate_schemas
-        if not schema:
-            namespaced_entry = re.search(r"\b(?:POLICY|ROW SECURITY) (\S+)", normalized)
-            if namespaced_entry:
-                schema = namespaced_entry.group(1).strip('"')
-        if schema and schema != "-":
-            return schema.lower() not in selected_schemas
-        if _toc_has_schema_tag(normalized, "keycloak"):
-            return True
-        # The target database itself and its privileges are installation infrastructure.
-        return bool(re.search(r"\b(?:DATABASE|DATABASE PROPERTIES) - ", normalized)
-                    or re.search(r"\b(?:ACL|COMMENT|SECURITY LABEL) - DATABASE ", normalized))
-    if schema:
-        schema_lower = schema.lower()
-        if schema_lower not in selected_schemas:
-            return True
-        # Schemas are created/preserved explicitly by the restore pre-clean step.
-        # Letting pg_restore handle SCHEMA objects would produce DROP SCHEMA/CREATE
-        # SCHEMA statements that are unsafe for environment-specific FDW schemas.
-        if _toc_has_description(upper, "SCHEMA"):
-            return True
-        if _toc_has_description(upper, "DEFAULT ACL"):
-            return True
-        if _toc_has_description(upper, "ACL"):
-            return True
-        if _toc_has_description(upper, "COMMENT") and _toc_comment_targets_schema(stripped, schema):
-            return True
-    elif _toc_has_schema_tag(normalized, "keycloak"):
-        return True
-    return False
-
-
-def _toc_comment_targets_schema(line: str, schema: str) -> bool:
-    normalized = re.sub(r"\s+", " ", line).strip()
-    return bool(re.search(rf"\\bCOMMENT\\s+-\\s+{re.escape(schema)}\\b", normalized, flags=re.IGNORECASE))
-
-def _parse_pg_restore_toc_line(line: str) -> dict[str, str | None] | None:
-    # pg_restore --list lines are normally shaped as:
-    #   dump_id; catalog_oid object_oid DESCRIPTION schema name owner
-    # The fields after DESCRIPTION vary by object type, so we only extract the
-    # schema field for object classes where PostgreSQL stores schema-qualified
-    # application objects.
-    if ";" not in line:
-        return None
-    _, rest = line.split(";", 1)
-    parts = rest.strip().split()
-    if len(parts) < 3:
-        return None
-    words = parts[2:]
-    descriptions = (
-        "TABLE DATA",
-        "MATERIALIZED VIEW DATA",
-        "MATERIALIZED VIEW",
-        "FOREIGN TABLE",
-        "DEFAULT ACL",
-        "ACL",
-        "COMMENT",
-        "CONSTRAINT",
-        "FK CONSTRAINT",
-        "INDEX",
-        "TRIGGER",
-        "RULE",
-        "SEQUENCE OWNED BY",
-        "SEQUENCE SET",
-        "SEQUENCE",
-        "TABLE",
-        "VIEW",
-        "FUNCTION",
-        "PROCEDURE",
-        "ROUTINE",
-        "TYPE",
-        "DOMAIN",
-        "SCHEMA",
-    )
-    description: str | None = None
-    remainder: list[str] = []
-    upper_words = [word.upper() for word in words]
-    for candidate in descriptions:
-        candidate_words = candidate.split()
-        if upper_words[: len(candidate_words)] == candidate_words:
-            description = candidate
-            remainder = words[len(candidate_words) :]
-            break
-    if description is None:
-        return None
-
-    schema: str | None = None
-    if description == "SCHEMA":
-        schema = remainder[1] if len(remainder) >= 2 and remainder[0] == "-" else (remainder[0] if remainder else None)
-    elif description in {"TABLE DATA", "MATERIALIZED VIEW DATA", "MATERIALIZED VIEW", "FOREIGN TABLE", "DEFAULT ACL", "ACL", "COMMENT", "CONSTRAINT", "FK CONSTRAINT", "INDEX", "TRIGGER", "RULE", "SEQUENCE OWNED BY", "SEQUENCE SET", "SEQUENCE", "TABLE", "VIEW", "FUNCTION", "PROCEDURE", "ROUTINE", "TYPE", "DOMAIN"}:
-        schema = remainder[0] if remainder else None
-    if schema == "-":
-        schema = None
-    return {"description": description, "schema": schema.strip('\"') if schema else None}
-
-
-def _toc_has_description(upper_line: str, description: str) -> bool:
-    # Match the TOC object type (or a metadata entry targeting that type),
-    # never an arbitrary object name such as a table named "server".
-    return bool(re.match(
-        rf"^\s*\d+;\s+\d+\s+\d+\s+(?:(?:ACL|COMMENT|SECURITY LABEL)\s+\S+\s+)?{re.escape(description)}(?:\s|$)",
-        upper_line,
-    ))
-
-
-def _toc_has_schema_tag(line: str, schema_name: str) -> bool:
-    parts = line.split()
-    schema_lower = schema_name.lower()
-    return schema_lower in {part.strip('\"').lower() for part in parts}
+    if schema := _TOC_SCHEMA.match(line):
+        name = schema[1].strip('"')
+        # Replay required grants on existing application schemas, but keep the
+        # local public and FDW schema ACLs and never change an existing owner.
+        if " ACL - SCHEMA " in line and name != "public" and all(ns != name for ns, _ in foreign):
+            return name not in selected_schemas
+        return name not in recreate_schemas
+    entry = _TOC_APPLICATION.match(line) or _TOC_OBJECT_ACL.match(line)
+    return bool(entry and entry[1] != "-" and entry[1].strip('"') not in selected_schemas)
 
 
 def _sql_text_array(values: Sequence[str]) -> str:
@@ -2201,56 +1992,33 @@ def _sql_text_array(values: Sequence[str]) -> str:
     return "array[" + ", ".join(quoted) + "]::text[]"
 
 
-def _run_pg_restore_with_list(
-    repo_root: Path,
-    service: ServiceDatabaseConnection,
-    dump_path: Path,
-    restore_list: str,
-    application_schemas: Sequence[str],
-    command_env: dict[str, str],
-    *,
-    recreate_schemas: set[str] | None = None,
-    migration_role: str | None = None,
-) -> None:
-    connection = service.connection
-    project_schemas = sorted(schema for schema in (recreate_schemas or ()) if re.fullmatch(PROJECT_SCHEMA_PATTERN, schema))
-    core_schemas = [schema for schema in application_schemas if schema not in (recreate_schemas or ())]
-    schema_array_sql = _sql_text_array(core_schemas)
-    setup_script = r'''
-set -eu
-umask 077
-command -v pg_restore >/dev/null 2>&1 || { echo "pg_restore is not available in the aurea-postgresql-client image." >&2; exit 127; }
-command -v psql >/dev/null 2>&1 || { echo "psql is not available in the aurea-postgresql-client image." >&2; exit 127; }
-command -v tar >/dev/null 2>&1 || { echo "tar is not available in the aurea-postgresql-client image." >&2; exit 127; }
-tmp="/tmp/aurea-pg-restore.$$"
-rm -rf "$tmp"
-mkdir -p "$tmp"
-trap 'rm -rf "$tmp"' EXIT HUP INT TERM
-tar -xf - -C "$tmp"
-'''
-    preclean = r'''do $$
+def _preclean_sql(core_schemas: list[str], projects: list[str], owner: str | None, lo_roles: list[str]) -> str:
+    # pg_dump emits object ACLs relative to PostgreSQL's built-in defaults. Applying
+    # the target owner's schema defaults first would silently undo explicit revocations.
+    return f'''do $$
 declare
   item record;
   schema_name text;
-  restore_schemas text[] := __AUREA_SCHEMA_ARRAY__;
-  project_schemas text[] := __AUREA_PROJECT_SCHEMA_ARRAY__;
-  preserve_roles boolean := __AUREA_PRESERVE_ROLES__;
+  restore_schemas text[] := {_sql_text_array(core_schemas)};
 begin
-  foreach schema_name in array project_schemas
+  foreach schema_name in array {_sql_text_array(projects)}
   loop
     execute format('drop schema if exists %I cascade', schema_name);
   end loop;
-  foreach schema_name in array restore_schemas
-  loop
-    execute format('create schema if not exists %I', schema_name);
-  end loop;
   for item in
-    select oid
-    from pg_largeobject_metadata
-    where preserve_roles or lomowner = current_user::regrole
+    select distinct n.nspname, pg_get_userbyid(d.defaclrole) as creator,
+      case d.defaclobjtype when 'r' then 'tables' when 'S' then 'sequences'
+        when 'f' then 'functions' when 'T' then 'types' end as kind,
+      case when a.grantee = 0 then 'PUBLIC' else quote_ident(pg_get_userbyid(a.grantee)) end as grantee
+    from pg_default_acl d join pg_namespace n on n.oid = d.defaclnamespace
+    cross join lateral aclexplode(d.defaclacl) a
+    where n.nspname = any(restore_schemas) and pg_get_userbyid(d.defaclrole) = '{owner or ""}'
   loop
-    perform pg_catalog.lo_unlink(item.oid);
+    execute format('alter default privileges for role %I in schema %I revoke all on %s from %s',
+                   item.creator, item.nspname, item.kind, item.grantee);
   end loop;
+  perform pg_catalog.lo_unlink(oid) from pg_largeobject_metadata
+    where pg_get_userbyid(lomowner) = any({_sql_text_array(lo_roles)});
 
   for item in
     select
@@ -2259,8 +2027,7 @@ begin
     from pg_class c
     join pg_namespace n on n.oid = c.relnamespace
     where n.nspname = any(restore_schemas)
-      and c.relkind in ('r', 'p', 'v', 'm', 'S', 'f')
-      and (not preserve_roles or c.relkind <> 'f')
+      and c.relkind in ('r', 'p', 'v', 'm', 'S')
       and not exists (
         select 1
         from pg_depend d
@@ -2268,17 +2035,7 @@ begin
           and d.objid = c.oid
           and d.deptype = 'e'
       )
-    order by
-      case c.relkind
-        when 'v' then 1
-        when 'm' then 1
-        when 'f' then 2
-        when 'r' then 2
-        when 'p' then 2
-        when 'S' then 3
-        else 4
-      end,
-      c.relname
+    order by case c.relkind when 'v' then 1 when 'm' then 1 when 'S' then 3 else 2 end
   loop
     execute case item.relkind
       when 'v' then 'drop view if exists '
@@ -2328,13 +2085,11 @@ begin
     execute 'drop type if exists ' || item.qualified_name || ' cascade';
   end loop;
 end $$;
-'''.replace("__AUREA_SCHEMA_ARRAY__", schema_array_sql).replace(
-        "__AUREA_PROJECT_SCHEMA_ARRAY__", _sql_text_array(project_schemas)
-    ).replace("__AUREA_PRESERVE_ROLES__", "true" if recreate_schemas is not None else "false")
-    if recreate_schemas is not None:
-        # pg_restore creates missing schemas and restores their owners/ACLs natively.
-        # Reject excessive migration privileges before committing the restore.
-        check = f"""DO $$
+'''
+
+
+def _project_restore_check_sql(migration_role: str) -> str:
+    return f"""DO $$
 BEGIN
   IF EXISTS (SELECT 1 FROM pg_namespace n WHERE n.nspname IN ('public', 'aurea', 'runtime', 'keycloak')
       AND has_schema_privilege(({_sql_text_array([migration_role])})[1], n.oid, 'CREATE')) THEN
@@ -2342,82 +2097,189 @@ BEGIN
   END IF;
 END $$;
 """
-        shell_script = setup_script + "cat > \"$tmp/preclean.sql\" <<'SQL'\n" + preclean + r'''SQL
-pg_restore --use-list "$tmp/restore.list" --file "$tmp/restore.sql" "$tmp/dump"
-cat > "$tmp/check.sql" <<'SQL'
-''' + check + r'''SQL
-psql -X --host "$PGHOST" --port "$PGPORT" --username "$PGUSER" --dbname "$PGDATABASE" \
-  --set ON_ERROR_STOP=1 --single-transaction --quiet --file "$tmp/preclean.sql" --file "$tmp/restore.sql" --file "$tmp/check.sql"
-'''
+
+
+def _legacy_grants_sql(service: str, owner: str, values: dict[str, str], schemas: set[str], exclude_los: bool) -> str:
+    runtime = values.get("ENGINE_RUNTIME_DATABASE_USERNAME" if service == "engine" else f"{service.upper()}_DATABASE_USERNAME")
+    sql = ""
+    if runtime and runtime != owner:
+        sql += render_runtime_public_schema_grants_sql(owner, runtime, read_liquibase=False)
+        if service == "engine" and "runtime" in schemas:
+            sql += render_engine_runtime_schema_grants_sql(owner, runtime)
+        # Only grant access to files referenced by the application. An arbitrary
+        # oid column or an unrelated large object is not proof of such access.
+        files = {
+            "modeler": (("project_files", "file_data"), ("project_files_aud", "file_data")),
+            "dashboards": (("wiki_pages_attachments", "file_data"), ("cached_image_contents", "file_data"),
+                           ("report_branding", "image")),
+        }
+        for table, column in (() if exclude_los else files.get(service, ())):
+            sql += f"""DO $$ DECLARE obj oid; BEGIN
+  IF EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass('public.{table}')
+             AND attname = '{column}' AND atttypid = 'oid'::regtype) THEN
+    FOR obj IN SELECT DISTINCT m.oid FROM public.{table} t
+        JOIN pg_largeobject_metadata m ON m.oid = t.{column} WHERE pg_get_userbyid(m.lomowner) = '{owner}'
+    LOOP
+      EXECUTE format('GRANT SELECT, UPDATE ON LARGE OBJECT %s TO %I', obj, '{runtime}');
+    END LOOP;
+  END IF;
+END $$;
+"""
+    if service == "engine" and "aurea" in schemas:
+        sql += "REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA aurea FROM PUBLIC;\n"
+        if bpmn_enabled(values):
+            role = values.get("FEATURES_DATABASE_USERNAME")
+            if not role or role in (owner, runtime):
+                raise BackupError("Restoring legacy Engine grants requires a distinct Features role.")
+            sql += f'GRANT USAGE ON SCHEMA aurea TO "{role}";\n'
+            for function in FEATURES_FUNCTIONS:
+                sql += f"""DO $$ BEGIN IF to_regprocedure('{function}') IS NOT NULL THEN
+  GRANT EXECUTE ON FUNCTION {function} TO "{role}";
+END IF; END $$;
+"""
+            for table, grants in (("outbox_event", "SELECT, UPDATE, DELETE"), ("outbox_organization", "SELECT")):
+                sql += f"""DO $$ BEGIN IF to_regclass('aurea.{table}') IS NOT NULL THEN
+  GRANT {grants} ON aurea.{table} TO "{role}";
+END IF; END $$;
+"""
+    return sql
+
+
+def _remap_restore_roles(sql: BinaryIO, output: BinaryIO, mapping: dict[str, str]) -> None:
+    # Only the role positions in pg_restore's generated statements are portable.
+    # Never substitute names in COPY data, SQL literals, routine bodies or policy expressions.
+    names = {old.encode(): new.encode() for old, new in mapping.items()}
+    identifier = rb'"(?:[^"]|"")*"|[a-zA-Z_][\w$]*'
+    ident = rb"(?:" + identifier + rb")"
+    policy = re.compile(rb"^(CREATE POLICY " + ident + rb" ON " + ident + rb"\." + ident +
+                        rb"(?: AS \w+)?(?: FOR \w+)? TO )(" + ident + rb"(?:, " + ident + rb")*)")
+
+    def role(token: bytes) -> bytes:
+        if token == b"PUBLIC":
+            return token
+        new = names.get(token.strip(b'"'))
+        return b'"' + new + b'"' if new else token
+
+    delimiter = re.compile(rb"""--|['"]|(?<![\w$])\$\w*\$""")
+    quote = None
+    copying = False
+    for line in sql:
+        if copying:
+            copying = line != b"\\.\n"
+        elif not quote and line.startswith(b"COPY ") and line.endswith(b" FROM stdin;\n"):
+            copying = True
+        else:
+            if not quote:
+                if line.startswith(b"ALTER DEFAULT PRIVILEGES FOR ROLE "):
+                    line = re.sub(rb"^ALTER DEFAULT PRIVILEGES FOR ROLE (\S+)",
+                                  lambda m: b"ALTER DEFAULT PRIVILEGES FOR ROLE " + role(m[1]), line)
+                if line.startswith((b"GRANT ", b"REVOKE ", b"ALTER DEFAULT PRIVILEGES ")):
+                    line = re.sub(rb" (TO|FROM) (\S+?)(?= WITH GRANT OPTION;|;$)",
+                                  lambda m: b" " + m[1] + b" " + role(m[2]), line)
+                elif line.startswith(b"ALTER "):
+                    line = re.sub(rb" OWNER TO (\S+);$", lambda m: b" OWNER TO " + role(m[1]) + b";", line)
+                elif line.startswith(b"CREATE POLICY "):
+                    line = policy.sub(lambda m: m[1] + re.sub(identifier, lambda t: role(t[0]), m[2]), line)
+                elif line.startswith(b"SET SESSION AUTHORIZATION "):
+                    line = re.sub(rb"'([^']+)';$", lambda m: b"'" + names.get(m[1], m[1]) + b"';", line)
+            pos = 0
+            while pos < len(line):
+                if quote:
+                    end = line.find(quote, pos)
+                    if end < 0:
+                        break
+                    pos, quote = end + len(quote), None
+                else:
+                    match = delimiter.search(line, pos)
+                    if not match or match[0] == b"--":
+                        break
+                    pos, quote = match.end(), match[0]
+        output.write(line)
+    if quote or copying:
+        raise BackupError("Unexpected end of PostgreSQL restore SQL while mapping roles.")
+
+
+def _restore_transaction(sql: BinaryIO, output: BinaryIO, preclean: str, post: str, mapping: dict[str, str]) -> None:
+    # Keep pg_restore -1's BEGIN, session settings and final COMMIT. Without -1,
+    # pg_restore emits separate commits for BLOBS, even when psql runs with -1.
+    size = sql.seek(0, os.SEEK_END)
+    sql.seek(0)
+    header, settings, _ = sql.read(4096).partition(b"\nSET row_security = off;\n")
+    header += settings
+    tail = sql.seek(max(0, size - 4096))
+    last, commit, footer = sql.read().rpartition(b"\nCOMMIT;\n")
+    end = tail + len(last) + 1
+    if (b"\nBEGIN;\n" not in header or not settings or not commit or end < len(header)
+            or not footer.lstrip().startswith(b"--")):
+        raise BackupError("Unexpected pg_restore transaction boundaries; database was not changed.")
+    sql.truncate(end)
+    sql.seek(len(header))
+    # v5's pg_restore 18 emits this setting even for PostgreSQL 16, which lacks it.
+    header = header.replace(b"\nSET transaction_timeout = 0;\n",
+                            b"\nSELECT pg_catalog.set_config('transaction_timeout', '0', true)"
+                            b" WHERE pg_catalog.current_setting('transaction_timeout', true) IS NOT NULL;\n", 1)
+    output.write(header + preclean.encode() + b"\n")
+    if mapping:
+        _remap_restore_roles(sql, output, mapping)
     else:
-        shell_script = setup_script + r'''psql --host "$PGHOST" --port "$PGPORT" --username "$PGUSER" --dbname "$PGDATABASE" --set ON_ERROR_STOP=1 --quiet <<'SQL'
-''' + preclean + r'''SQL
-pg_restore \
-  --host "$PGHOST" \
-  --port "$PGPORT" \
-  --username "$PGUSER" \
-  --dbname "$PGDATABASE" \
-  --no-owner \
-  --no-privileges \
-  --exit-on-error \
-  --single-transaction \
-  --use-list "$tmp/restore.list" \
-  "$tmp/dump"
+        shutil.copyfileobj(sql, output, CHECKSUM_READ_CHUNK_SIZE)
+    # Send COMMIT only after the entire dump and final checks.
+    output.write(post.encode() + commit + footer)
+
+
+def _run_pg_restore_with_list(
+    repo_root: Path, service: ServiceDatabaseConnection, dump_path: Path, restore_list: str,
+    command_env: dict[str, str], preclean: str, post: str, mapping: dict[str, str],
+) -> None:
+    script = r'''
+set -eu
+umask 077
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+tar -xf - -C "$tmp"
+pg_restore --single-transaction --use-list "$tmp/restore.list" --file=- "$tmp/dump"
 '''
-    command = [
-        "docker",
-        "compose",
-        "run",
-        "--rm",
-        "--no-deps",
-        "-e",
-        f"PGHOST={connection.host}",
-        "-e",
-        f"PGPORT={connection.port}",
-        "-e",
-        f"PGDATABASE={connection.database}",
-        "-e",
-        f"PGUSER={connection.username}",
-        "-e",
-        f"PGPASSWORD={connection.password}",
-        "-e",
-        "PGSSLMODE=disable",
-        "-e",
-        "PGCONNECT_TIMEOUT=20",
-        "--entrypoint",
-        "sh",
-        "aurea-postgresql-client",
-        "-c",
-        shell_script,
-    ]
+    connection = service.connection
+    with tempfile.TemporaryFile(dir=dump_path.parent) as sql:
+        _stream_restore_command(repo_root, service, [*_pg_client("sh"), "-c", script], command_env,
+                                lambda output: _write_pg_restore_stream(output, dump_path, restore_list), sql)
+        _stream_restore_command(repo_root, service, [*_pg_client("psql", connection), "-Xq", "-v", "ON_ERROR_STOP=1", "-f", "-"],
+                                dict(command_env, PGPASSWORD=connection.password),
+                                lambda output: _restore_transaction(sql, output, preclean, post, mapping))
+
+
+def _stream_restore_command(
+    repo_root: Path, service: ServiceDatabaseConnection, command: list[str], command_env: dict[str, str],
+    write_input: Callable[[BinaryIO], None], stdout: BinaryIO | int = subprocess.DEVNULL,
+) -> None:
     with tempfile.TemporaryFile() as stderr_file:
         process = subprocess.Popen(
             command,
             cwd=repo_root,
             env=command_env,
             stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
+            stdout=stdout,
             stderr=stderr_file,
         )
         assert process.stdin is not None
         try:
-            _write_pg_restore_stream(process.stdin, dump_path, restore_list)
+            with process.stdin:
+                write_input(process.stdin)
         except BrokenPipeError:
-            pass
+            if process.wait() == 0:
+                raise BackupError(f"database restore stream closed early for {service.service}") from None
         finally:
-            with contextlib.suppress(BrokenPipeError):
-                process.stdin.close()
-        return_code = process.wait()
+            return_code = process.wait()
         stderr_file.seek(0)
         stderr_text = stderr_file.read().decode("utf-8", errors="replace")
     if return_code != 0:
         raise BackupError(
             f"database restore failed for {service.service}: "
-            f"{_redact(stderr_text.strip(), [connection.password]) or 'unknown error'}"
+            f"{_redact(stderr_text.strip(), [service.connection.password]) or 'unknown error'}"
         )
 
 
-def _write_pg_restore_stream(output: io.BufferedWriter, dump_path: Path, restore_list: str) -> None:
+def _write_pg_restore_stream(output: BinaryIO, dump_path: Path, restore_list: str) -> None:
     with tarfile.open(fileobj=output, mode="w|") as archive:
         list_payload = restore_list.encode("utf-8")
         list_info = tarfile.TarInfo("restore.list")
@@ -2427,6 +2289,7 @@ def _write_pg_restore_stream(output: io.BufferedWriter, dump_path: Path, restore
         dump_info.size = dump_path.stat().st_size
         with dump_path.open("rb") as dump_file:
             archive.addfile(dump_info, dump_file)
+
 
 def _restore_volume(
     payload_dir: Path,
@@ -2527,9 +2390,10 @@ def _format_bytes(value: int | None) -> str:
 def _write_manifest(
     staging_dir: Path,
     created_at: datetime,
-    target: ActiveTarget,
+    target: TargetMetadata,
     sections: Sequence[str],
     warnings: Sequence[str],
+    roles: dict[str, dict[str, str]],
     project_backup: object = None,
 ) -> None:
     payload: dict[str, object] = {
@@ -2548,6 +2412,7 @@ def _write_manifest(
     if "databases" in sections:
         payload["database_dump_format"] = DATABASE_DUMP_FORMAT
         payload["database_dump_options"] = dict(DATABASE_DUMP_OPTIONS)
+        payload["database_roles"] = roles
         if project_backup is not None:
             payload[ENGINE_PROJECT_BACKUP_KEY] = project_backup
     manifest_path = staging_dir / "manifest.json"

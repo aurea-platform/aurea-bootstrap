@@ -61,19 +61,22 @@ from .keycloak_bootstrap import (
     resolve_keycloak_url,
 )
 from .postgres_bootstrap import ADMIN_PASSWORD_FALLBACK, ENGINE_MESSAGE_QUEUE_CONFIG_QUERY, KEYCLOAK_FDW_READY_SQL, KEYCLOAK_FDW_SERVICES, MIN_POSTGRES_VERSION_NUM, BootstrapError, _managed_postgres_ready, _managed_postgres_status, decode_engine_message_queue_config, engine_message_queue_mismatches, run_psql
-from .postgres_config import DATABASE_SERVICES, PostgresConfigError, PostgresConnection, PostgresPlan, build_postgres_plan, liquibase_connection_for_service, parse_compose_profiles, parse_jdbc_postgres_url
+from .postgres_config import (
+    DATABASE_SERVICES, JDBC_URL_SERVICES, RLS_DATABASE_SERVICES, PostgresConfigError, PostgresConnection,
+    PostgresPlan, bpmn_enabled, build_postgres_plan, liquibase_connection_for_service, parse_compose_profiles,
+    parse_jdbc_postgres_url,
+)
 from .process import REPO_ROOT, run_command
 from .redaction import secret_values
 from .release_manager_filesystem import RELEASE_MANAGER_SERVICE, read_release_manager_uid
 from .self_install import DEFAULT_LINK, command_resolves_to_target, path_contains_directory, select_install_link_path
 from .cli_ui import CliConsole, display_details, plain_status
-from .targets import read_active_target
+from .targets import BUNDLE_SERVICES, ensure_target_is_deployable, read_active_target
 from .webdav_diagnostics import check_webdav
 from .docker_images import DockerImageError, check_required_images, classify_docker_error, docker_failure_details, installation_stage
 
 
 SELF_MANAGED_RELOAD_SERVICES = (RELEASE_MANAGER_SERVICE, "aurea-proxy")
-DOCTOR_POSTGRES_SERVICES = DATABASE_SERVICES
 COMPOSE_OVERRIDE_FILENAMES = (
     ".override-compose.yaml",
     ".override-compose.yml",
@@ -96,6 +99,13 @@ BASE_RABBITMQ_CONSUMERS = {"aurea-admin", "aurea-dashboards", "aurea-features", 
 
 
 def run_doctor(verbose: bool = False, color: str = "auto") -> int:
+    try:
+        target = read_active_target(REPO_ROOT)
+    except (OSError, UnicodeError):
+        print("Error: Cannot read current-release/manifest.yaml. Check the active target and file permissions.")
+        return 1
+    if target is not None and not ensure_target_is_deployable(target, compose_path=REPO_ROOT / "compose.yaml"):
+        return 1
     env_path = REPO_ROOT / ".env"
     console = CliConsole(color=color, secrets=secret_values(parse_env_file(env_path)) if env_path.exists() else ())
     console.header(
@@ -649,9 +659,9 @@ def _check_generated_compose_freshness(repo_root: Path) -> list[CheckResult]:
     source_paths = [manifest_path]
     if images_path.exists():
         source_paths.append(images_path)
-    bundle = _manifest_value(manifest_path, "compose_bundle")
-    if bundle:
-        source_paths.append(repo_root / "compose-bundles" / bundle / "compose.yaml")
+    target = read_active_target(repo_root)
+    if target and target.can_deploy:
+        source_paths.append(repo_root / "compose-bundles" / target.bundle / "compose.yaml")
 
     try:
         compose_mtime = compose_path.stat().st_mtime
@@ -661,19 +671,6 @@ def _check_generated_compose_freshness(repo_root: Path) -> list[CheckResult]:
     if not stale:
         return []
     return [warn("Generated compose.yaml may be stale", ["Run:", "  aurea target refresh"])]
-
-
-def _manifest_value(manifest_path: Path, key: str) -> str:
-    try:
-        lines = manifest_path.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return ""
-    prefix = f"{key}:"
-    for line in lines:
-        if line.startswith(prefix):
-            value = line[len(prefix):].strip().split(" #", 1)[0].strip()
-            return value.strip("'\"")
-    return ""
 
 
 def _check_self_managed_service_images(repo_root: Path) -> list[CheckResult]:
@@ -944,15 +941,16 @@ def _engine_grants_key_checks(environment: dict[str, str], label: str, expected_
 def _check_engine_credentials_grants(env_path: Path, compose_path: Path, repo_root: Path, live: bool = True,
                                      first_install: bool = False) -> list[CheckResult]:
     target = read_active_target(repo_root)
-    if target is None or target.bundle != "v5" or not env_path.is_file() or not compose_path.is_file():
+    if target is None or not target.can_deploy or not env_path.is_file() or not compose_path.is_file():
         return []
+    runtime = BUNDLE_SERVICES[target.bundle]
     values = parse_env_file(env_path)
     config, _details = _render_compose_config(repo_root, compose_path, env_path)
     if config is None:
         return [warn("Engine grants configuration not verified", ["Effective Compose configuration is unavailable; no repair or image pull was attempted."])]
-    service = config["services"].get("aurea-engine")
+    service = config["services"].get(runtime["engine"])
     profiles = parse_compose_profiles(os.environ.get("COMPOSE_PROFILES", values.get("COMPOSE_PROFILES", "")))
-    process = config["services"].get("aurea-process-engine")
+    process = config["services"].get(runtime["process_engine"])
     engine_active = isinstance(service, dict) and ("*" in profiles or _compose_service_is_active(service, profiles))
     process_active = isinstance(process, dict) and ("*" in profiles or _compose_service_is_active(process, profiles))
     if not engine_active and process_active:
@@ -998,7 +996,7 @@ def _check_engine_credentials_grants(env_path: Path, compose_path: Path, repo_ro
     engine_client = environment.get("KEYCLOAK_CLIENT_ID", "")
     if not _engine_grants_client_matches(engine_client, expected_client):
         results.append(fail("Engine grants technical client identity not propagated", ["Engine KEYCLOAK_CLIENT_ID must match ENGINE_CLIENT_ID; no identity is inferred from an administrator or process-engine token."]))
-    results.extend(_check_process_engine_credentials_grants(config, profiles, environment, expected_client,
+    results.extend(_check_process_engine_credentials_grants(runtime["process_engine"], process, profiles, environment, expected_client,
                                                            repo_root, compose_path, env_path, live, deferred_images))
 
     if deferred_images:
@@ -1011,7 +1009,7 @@ def _check_engine_credentials_grants(env_path: Path, compose_path: Path, repo_ro
         results.append(info("Engine grants runtime configuration not verified", ["Container checks are deferred until runtime is available."], first_install_deferred=True))
         return results
 
-    command = _compose_config_command(repo_root, compose_path, env_path)[:-3] + ["ps", "-q", "aurea-engine"]
+    command = _compose_config_command(repo_root, compose_path, env_path)[:-3] + ["ps", "-q", runtime["engine"]]
     listed = _run_local_command(command, repo_root, timeout=20)
     ids = listed.stdout.split() if listed.returncode == 0 else []
     if not ids:
@@ -1061,12 +1059,11 @@ def _engine_grants_client_matches(actual: str | None, expected: str) -> bool:
                 and not any(ord(char) < 32 or ord(char) == 127 for char in expected) and actual == expected)
 
 
-def _check_process_engine_credentials_grants(config: dict, profiles: set[str], engine: dict[str, str],
+def _check_process_engine_credentials_grants(name: str, service: dict | None, profiles: set[str], engine: dict[str, str],
                                              expected_client: str, repo_root: Path, compose_path: Path,
                                              env_path: Path, live: bool,
                                              deferred_images: list[str] | None = None) -> list[CheckResult]:
     """Read-only comparison of both writers/readers of the same encrypted DB records."""
-    service = config["services"].get("aurea-process-engine")
     if not isinstance(service, dict):
         return [warn("Process-engine grants configuration not verified", ["aurea-process-engine is missing from effective Compose. Refresh the bundle separately before applying configuration."])]
     if "*" not in profiles and not _compose_service_is_active(service, profiles):
@@ -1091,7 +1088,7 @@ def _check_process_engine_credentials_grants(config: dict, profiles: set[str], e
     if not live:
         results.append(info("Process-engine grants runtime configuration not verified", ["Container checks are deferred until runtime is available."], first_install_deferred=True))
         return results
-    command = _compose_config_command(repo_root, compose_path, env_path)[:-3] + ["ps", "-q", "aurea-process-engine"]
+    command = _compose_config_command(repo_root, compose_path, env_path)[:-3] + ["ps", "-q", name]
     listed = _run_local_command(command, repo_root, timeout=20)
     ids = listed.stdout.split() if listed.returncode == 0 else []
     containers, _ = _engine_grants_metadata(["docker", "inspect", *ids], repo_root) if ids else (None, False)
@@ -1207,9 +1204,8 @@ def _missing_environment_repair_details(missing: list[str]) -> list[str]:
     missing = [name for name in missing if name not in ENCRYPTION_KEYS]
     if not missing:
         return key_details
-    repairable_services = ("admin", "dashboards", "engine", "features", "keycloak", "modeler")
     missing_service = next(
-        (service for service in repairable_services if any(name.startswith(f"{service.upper()}_") for name in missing)),
+        (service for service in DATABASE_SERVICES if any(name.startswith(f"{service.upper()}_") for name in missing)),
         None,
     )
     if missing_service is not None:
@@ -1218,21 +1214,7 @@ def _missing_environment_repair_details(missing: list[str]) -> list[str]:
             f"  aurea env repair {missing_service}",
         ]
         if missing_service == "features":
-            details.extend([
-                "With maintenance access, run:",
-                "  aurea db create features",
-                "Without maintenance access, use this operator/DBA sequence:",
-                "  aurea target refresh",
-                "  aurea db create features --sql > aurea-features-provisioning.sql",
-                "  scp aurea-features-provisioning.sql <db-admin>@<db-host>:/tmp/aurea-features-provisioning.sql",
-                "DBA executes on the database server:",
-                "  sudo -u postgres psql -d postgres -v ON_ERROR_STOP=1 -f /tmp/aurea-features-provisioning.sql",
-                "Before execution, verify that FEATURES_DATABASE_USERNAME/PASSWORD match the existing features role; the SQL may update its password.",
-                "Then verify and start only the new service:",
-                "  aurea env validate",
-                "  aurea doctor",
-                 "  aurea install",
-            ])
+            details.extend(_features_database_provisioning_details())
         else:
             details.extend([
                 "Then verify the environment and retry:",
@@ -1434,7 +1416,7 @@ def _check_engine_rabbitmq_configuration(env_path: Path, repo_root: Path) -> lis
     if "bpmn" not in profiles and "*" not in profiles:
         return []
     try:
-        plan = build_postgres_plan(env_values, services=DOCTOR_POSTGRES_SERVICES, repo_root=repo_root)
+        plan = build_postgres_plan(env_values)
     except PostgresConfigError as exc:
         return [info("Engine RabbitMQ configuration check skipped", [str(exc)])]
     engine = next((service.connection for service in plan.service_connections if service.service == "engine"), None)
@@ -2193,11 +2175,9 @@ def _collect_postgres_checks(env_path: Path, repo_root: Path, live: bool, first_
     if not env_path.exists():
         return []
     env_values = parse_env_file(env_path)
-    from .targets import shared_features_target
-    shared = shared_features_target(repo_root)
-    config_results = _check_postgres_env_values(env_values, shared_features=shared)
+    config_results = _check_postgres_env_values(env_values)
     try:
-        plan = build_postgres_plan(env_values, services=DOCTOR_POSTGRES_SERVICES, repo_root=repo_root)
+        plan = build_postgres_plan(env_values)
     except PostgresConfigError as exc:
         return config_results + [fail("PostgreSQL configuration incomplete", [str(exc)])]
 
@@ -2253,7 +2233,7 @@ def _collect_postgres_checks(env_path: Path, repo_root: Path, live: bool, first_
         if index == 0 and service_results and service_results[0].failed and _is_postgres_connectivity_failure(service_results[0]):
             return results
 
-    if shared and "bpmn" in parse_compose_profiles(env_values.get("COMPOSE_PROFILES", "")):
+    if bpmn_enabled(env_values):
         engine = next((service.connection for service in plan.service_connections if service.service == "engine"), None)
         if engine is not None:
             results.append(_check_project_migration_account(repo_root, engine, env_values, maintenance_available))
@@ -2298,9 +2278,9 @@ def _check_managed_postgres_live_status(repo_root: Path) -> CheckResult | None:
     return None
 
 
-def _check_postgres_env_values(env_values: dict[str, str], shared_features: bool = True) -> list[CheckResult]:
+def _check_postgres_env_values(env_values: dict[str, str]) -> list[CheckResult]:
     results: list[CheckResult] = []
-    missing = _missing_postgres_env_vars(env_values, shared_features=shared_features)
+    missing = _missing_postgres_env_vars(env_values)
     if missing:
         results.append(
             fail(
@@ -2311,7 +2291,8 @@ def _check_postgres_env_values(env_values: dict[str, str], shared_features: bool
     else:
         results.append(ok("PostgreSQL service database configuration complete"))
 
-    for name in ["ADMIN_DATABASE_URL", "DASHBOARDS_DATABASE_URL", "ENGINE_DATABASE_URL", "MODELER_DATABASE_URL"]:
+    for service in JDBC_URL_SERVICES:
+        name = f"{service.upper()}_DATABASE_URL"
         value = env_values.get(name, "")
         if not value:
             continue
@@ -2332,19 +2313,20 @@ def _check_postgres_env_values(env_values: dict[str, str], shared_features: bool
     return results
 
 
-def _missing_postgres_env_vars(env_values: dict[str, str], shared_features: bool = True) -> list[str]:
+def _missing_postgres_env_vars(env_values: dict[str, str]) -> list[str]:
     required = [
         "KEYCLOAK_DATABASE_HOST",
         "KEYCLOAK_DATABASE_NAME",
         "KEYCLOAK_DATABASE_USERNAME",
         "KEYCLOAK_DATABASE_PASSWORD",
     ]
-    prefixes = ["ADMIN", "DASHBOARDS", "ENGINE", "MODELER"]
-    if shared_features and "bpmn" in parse_compose_profiles(env_values.get("COMPOSE_PROFILES", "")):
+    if bpmn_enabled(env_values):
         required.extend(["FEATURES_DATABASE_USERNAME", "FEATURES_DATABASE_PASSWORD"])
-    for prefix in prefixes:
+    for service in JDBC_URL_SERVICES:
+        prefix = service.upper()
         required.extend([f"{prefix}_DATABASE_URL", f"{prefix}_DATABASE_USERNAME", f"{prefix}_DATABASE_PASSWORD"])
-    for prefix in ["ADMIN", "DASHBOARDS", "MODELER"]:
+    for service in RLS_DATABASE_SERVICES:
+        prefix = service.upper()
         required.extend([f"{prefix}_LIQUIBASE_USER", f"{prefix}_LIQUIBASE_PASSWORD"])
     return [name for name in required if not env_values.get(name)]
 
@@ -2352,7 +2334,7 @@ def _missing_postgres_env_vars(env_values: dict[str, str], shared_features: bool
 def _postgres_env_repair_details(missing: list[str]) -> list[str]:
     services = [
         service
-        for service in ("admin", "dashboards", "engine", "features", "keycloak", "modeler")
+        for service in DATABASE_SERVICES
         if any(name.startswith(f"{service.upper()}_") for name in missing)
     ]
     if not services:
@@ -2368,7 +2350,8 @@ def _postgres_localhost_service_vars(env_values: dict[str, str]) -> list[str]:
     bad: list[str] = []
     if env_values.get("KEYCLOAK_DATABASE_HOST", "").strip().lower() in localhost:
         bad.append("KEYCLOAK_DATABASE_HOST")
-    for name in ["ADMIN_DATABASE_URL", "DASHBOARDS_DATABASE_URL", "ENGINE_DATABASE_URL", "MODELER_DATABASE_URL"]:
+    for service in JDBC_URL_SERVICES:
+        name = f"{service.upper()}_DATABASE_URL"
         try:
             parsed = parse_jdbc_postgres_url(env_values.get(name, ""))
         except PostgresConfigError:
@@ -2395,7 +2378,7 @@ def _check_postgres_connection(
     if result.returncode != 0:
         failure = _postgres_query_failure(f"PostgreSQL {display} reachable", result)
         failure.public_identifiers = {"database": connection.database, "user": connection.username}
-        if label == "features" and _is_missing_postgres_database_or_role(result):
+        if label == "features" and re.search(r'role ".+" does not exist', result.stderr or result.stdout, re.IGNORECASE):
             failure.details.extend(_features_database_provisioning_details())
         return [failure]
 
@@ -2609,17 +2592,9 @@ def _postgres_query_failure(title: str, result: subprocess.CompletedProcess[str]
     return fail(title, classification)
 
 
-def _is_missing_postgres_database_or_role(result: subprocess.CompletedProcess[str]) -> bool:
-    output = (result.stderr or result.stdout).lower()
-    return (
-        ("database" in output and "does not exist" in output)
-        or ("role" in output and "does not exist" in output)
-    )
-
-
 def _features_database_provisioning_details() -> list[str]:
     return [
-        "The Features login in Engine DB is not provisioned yet.",
+        "If the Features login in the Engine database is missing:",
         "Safe path A - when PostgreSQL maintenance access is available:",
         "  aurea db create features",
         "Safe path B - without maintenance access (recommended for prepared/external PostgreSQL):",
@@ -2632,6 +2607,7 @@ def _features_database_provisioning_details() -> list[str]:
         "It creates or updates only the Features login and grants inherited pg_read_all_data; it does not drop data or change database ownership.",
         "pg_read_all_data is cluster-wide (all databases with CONNECT), read-only and does not bypass RLS.",
         "After the login is ready, install applies Engine-owner grants before starting Features:",
+        "  aurea env validate",
         "  aurea doctor",
         "  aurea install",
     ]

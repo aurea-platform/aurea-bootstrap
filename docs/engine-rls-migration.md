@@ -52,15 +52,24 @@ SELECT rolname, rolcanlogin, rolbypassrls, rolsuper, rolcreatedb, rolcreaterole,
 FROM pg_roles
 WHERE rolname = '<runtime-role>';
 
--- Brakujące granty runtime na schematach, tabelach i sekwencjach.
+-- Tabele i sekwencje aplikacji, na których runtime nie ma kompletu uprawnień.
 SELECT namespace.nspname AS schema_name, relation.relname AS relation_name, relation.relkind
 FROM pg_class relation
 JOIN pg_namespace namespace ON namespace.oid = relation.relnamespace
 WHERE namespace.nspname IN ('public', 'runtime')
-  AND ((relation.relkind IN ('r', 'p', 'v', 'm')
-        AND NOT has_table_privilege('<runtime-role>', relation.oid, 'SELECT, INSERT, UPDATE, DELETE'))
-       OR (relation.relkind = 'S'
-        AND NOT has_sequence_privilege('<runtime-role>', relation.oid, 'USAGE, SELECT, UPDATE')))
+  AND NOT (namespace.nspname = 'public' AND relation.relname IN ('databasechangelog', 'databasechangeloglock'))
+  AND CASE
+    WHEN relation.relkind IN ('r', 'p', 'v', 'm') THEN NOT (
+      has_table_privilege('<runtime-role>', relation.oid, 'SELECT')
+      AND has_table_privilege('<runtime-role>', relation.oid, 'INSERT')
+      AND has_table_privilege('<runtime-role>', relation.oid, 'UPDATE')
+      AND has_table_privilege('<runtime-role>', relation.oid, 'DELETE'))
+    WHEN relation.relkind = 'S' THEN NOT (
+      has_sequence_privilege('<runtime-role>', relation.oid, 'USAGE')
+      AND has_sequence_privilege('<runtime-role>', relation.oid, 'SELECT')
+      AND has_sequence_privilege('<runtime-role>', relation.oid, 'UPDATE'))
+    ELSE false
+  END
 ORDER BY namespace.nspname, relation.relname;
 
 -- Rekordy, które nie zostały przypisane do organizacji.

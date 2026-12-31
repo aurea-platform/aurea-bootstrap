@@ -6,6 +6,8 @@ Zakładam, że jesteś już na maszynie, na której chcesz zainstalować środow
 
 Przygotuj repozytorium przy pomocy `aurea-get`, korzystając z instrukcji dla wybranego źródła dystrybucji. Szczegóły dalszej instalacji i wymagania środowiskowe opisuje [Aurea CLI](aurea-cli.md).
 
+Ta wersja instalatora obsługuje bundle v5. Jeśli aktualizujesz istniejącą instalację, sprawdź `./aurea target show` i wykonaj kopię zapasową przy użyciu zgodnej wersji instalatora. Dla v4 i starszych skorzystaj z [procedury aktualizacji z historycznego tagu Git](aurea-cli.md#upgrading-historical-installations).
+
 ## 1. Inicjalizacja konfiguracji środowiska
 
 Uruchamiamy kreator konfiguracji. Standardowy przepływ przygotowuje produkcyjną konfigurację dla najnowszego wydania, z zarządzanym PostgreSQL, BPMN, wewnętrznym `aurea-proxy` i publicznym URL opartym o wykryty hostname oraz port proxy.
@@ -36,6 +38,20 @@ Domyślne pierwsze logowanie do Aurea:
 Podczas instalacji organizacja nie jest tworzona. W wersjach z nowym ekranem powitalnym administrator po zalogowaniu wybiera utworzenie organizacji lub ustawienia systemu. Ekran powitalny jest domyślną stroną, dopóki administrator nie ma aktywnej organizacji. Starsze wersje wyświetlają formularz tworzenia organizacji w Keycloak.
 
 Po pierwszym logowaniu należy zmienić hasło. Hasło nie jest zapisywane do żadnego pliku. Jeżeli użytkownik `admin` już istnieje i nie ma required action `UPDATE_PASSWORD`, seed nie resetuje hasła. Techniczny admin Keycloaka z `.env` (`KEYCLOAK_ADMIN_USERNAME` / `KEYCLOAK_ADMIN_PASSWORD`) to inne konto niż aplikacyjny initial admin.
+
+### Opcjonalne rozpoznawanie dokumentów
+
+OCR jest domyślnie wyłączony i działa niezależnie od BPMN. W wydaniach i kanałach z lokalnym OCR wybierz w `aurea init` opcję `Open advanced configuration` i potwierdź `Enable local document recognition (OCR)?`. Instalator doda profil `ocr` i ustawi lokalny adres w Dashboards. Wersję obrazu określa plik `images.env` wybranego wydania lub kanału.
+
+Jeśli wybrane wydanie lub kanał zawiera OCR, po aktualizacji instalatora wykonaj `aurea target refresh`. Dopisz `ocr` do obecnej wartości `COMPOSE_PROFILES` w `.env` i uruchom `aurea up --pull ocr dashboards`. Jeśli wcześniej używałeś zewnętrznego OCR, usuń jego adres z `AUREA_OCR_ENDPOINT`. [Instrukcja CLI](aurea-cli.md#document-recognition) opisuje też wyłączanie OCR i używanie zewnętrznego serwera.
+
+### Opcjonalne podpowiedzi modelu językowego
+
+W zaawansowanej konfiguracji `aurea init` możesz włączyć lokalny model Qwen3 4B. Profil `llm` jest domyślnie wyłączony i niezależny od `ocr` i `bpmn`. Kontener ma limit 4 vCPU i 4 GiB RAM. Przy pierwszym starcie pobiera ok. 2,5 GB z Hugging Face. Kolejne uruchomienia korzystają z lokalnego wolumenu.
+
+Jeśli wybrany kanał lub wydanie zawiera usługę `aurea-llm`, po aktualizacji instalatora wykonaj `aurea target refresh`. Dopisz `llm` do istniejącej listy `COMPOSE_PROFILES` w `.env`, usuń ewentualny własny adres i alias modelu, a następnie wykonaj `aurea up --pull llm dashboards`. CLI uzupełni adres `http://aurea-llm:8080/v1`.
+
+Dashboards przekazuje tekst całej analizowanej strony, identyfikator definicji i opisy pól. Używaj tylko zaufanego serwera. Podpowiedzi wymagają weryfikacji. [Konfiguracja własnego serwera, praca offline i wyłączenie usługi](aurea-cli.md#local-language-model).
 
 ## 2. Zewnętrzny PostgreSQL jako opcja zaawansowana
 

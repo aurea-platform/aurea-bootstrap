@@ -13,15 +13,24 @@ from pathlib import Path
 from typing import Callable
 
 from .bool_env import parse_env_bool, render_env_bool
+from .compose_services import find_compose_services_file
 from .env_file import parse_env_file, write_private_env_file
 from .engine_credentials import ENGINE_GRANTS_OPTIONAL_ENV
 from .env_validate import validate_env_files
 from .docker_gid import DOCKER_GID, detect_docker_gid
 from .process import REPO_ROOT
-from .postgres_config import DATABASE_SERVICES, PostgresConfigError, RLS_DATABASE_SERVICES, parse_jdbc_postgres_url
+from .postgres_config import (
+    DATABASE_SERVICES, JDBC_URL_SERVICES, OWNED_DATABASE_SERVICES, PostgresConfigError, RLS_DATABASE_SERVICES,
+    bpmn_enabled, has_compose_managed_postgres, parse_compose_profiles, parse_jdbc_postgres_url,
+)
 from .secrets import ENCRYPTION_KEYS, ENCRYPTION_KEY_RECOVERY_HINT, EncryptionKeyError, encryption_key_value, generate_aes256_key_base64, generate_secret
 from .targets import activate_dev_target, activate_latest_target, has_active_target, read_active_target, refresh_active_target, target_display_path
 
+
+LOCAL_ENDPOINTS = {
+    "ocr": "http://aurea-ocr:8080/v1/ocr",
+    "llm": "http://aurea-llm:8080/v1",
+}
 
 CLIENT_SECRET_VARS = [
     "ADMIN_CLIENT_SECRET",
@@ -89,6 +98,8 @@ class InitConfig:
     keycloak_realm: str = "aurea"
     postgres_mode: str = POSTGRES_MODE_MANAGED
     enable_bpmn: bool = True
+    enable_ocr: bool = False
+    enable_llm: bool = False
     postgres_host: str = "aurea-postgresql"
     postgres_port: str = "5432"
     database_prefix: str = ""
@@ -234,7 +245,9 @@ def prepare_init_config(prompts, existing_values: dict[str, str], repo_root: Pat
         return standard_config
     if not _select_and_activate_target(prompts, repo_root):
         return None
-    config = ask_init_config(prompts, existing_values=existing_values)
+    services = find_compose_services_file(repo_root / "compose.yaml")
+    config = ask_init_config(prompts, existing_values=existing_values,
+                             ocr_available="aurea-ocr" in services, llm_available="aurea-llm" in services)
     target = read_active_target(repo_root)
     print_standard_config_summary(config, target_display_path(target) if target else target_label, final=True)
     if not prompts.confirm("Save this configuration to .env?", default=True):
@@ -286,7 +299,8 @@ def _print_init_next_steps(include_env_validate: bool = False) -> None:
     print("     aurea install")
 
 
-def ask_init_config(prompts=None, existing_values: dict[str, str] | None = None) -> InitConfig:
+def ask_init_config(prompts=None, existing_values: dict[str, str] | None = None, *,
+                    ocr_available: bool = True, llm_available: bool = True) -> InitConfig:
     if prompts is None:
         prompts = QuestionaryPrompts()
     existing_values = existing_values or {}
@@ -352,6 +366,9 @@ def ask_init_config(prompts=None, existing_values: dict[str, str] | None = None)
             if explicit:
                 explicit_secret_vars.append("AUREA_POSTGRES_MAINTENANCE_PASSWORD")
     enable_bpmn = prompts.confirm("Enable BPMN services?", default=defaults.enable_bpmn)
+    enable_ocr = ocr_available and prompts.confirm("Enable local document recognition (OCR)?", default=defaults.enable_ocr)
+    enable_llm = llm_available and prompts.confirm(
+        "Enable the local language model (Qwen 4B, 4 GiB RAM, 2.5 GB download)?", default=defaults.enable_llm)
     return InitConfig(
         project_name=project_name,
         pwa_name=pwa_name,
@@ -362,6 +379,8 @@ def ask_init_config(prompts=None, existing_values: dict[str, str] | None = None)
         keycloak_realm="aurea",
         postgres_mode=postgres_mode,
         enable_bpmn=enable_bpmn,
+        enable_ocr=enable_ocr,
+        enable_llm=enable_llm,
         postgres_host=postgres_host,
         postgres_port=postgres_port,
         database_prefix=database_prefix,
@@ -399,12 +418,14 @@ def build_standard_init_config(prompts=None, existing_values: dict[str, str] | N
         keycloak_realm="aurea",
         postgres_mode=POSTGRES_MODE_MANAGED,
         enable_bpmn=True,
+        enable_ocr=defaults.enable_ocr,
+        enable_llm=defaults.enable_llm,
         postgres_host=MANAGED_POSTGRES_HOST_DEFAULT,
         postgres_port="5432",
         database_prefix="",
         database_suffix="",
         naming_strategy=NAMING_STANDARD,
-        database_names={service: service for service in DATABASE_SERVICES},
+        database_names={service: service for service in OWNED_DATABASE_SERVICES},
         database_usernames={service: service for service in DATABASE_SERVICES},
         database_urls={},
         database_passwords={},
@@ -469,6 +490,10 @@ def _parse_port(value: str) -> int | None:
 
 def print_standard_config_summary(config: InitConfig, target_label: str = "latest deployable", final: bool = False) -> None:
     profiles = "core, bpmn" if config.enable_bpmn else "core"
+    if config.enable_ocr:
+        profiles += ", ocr"
+    if config.enable_llm:
+        profiles += ", llm"
     print("Final configuration summary" if final else "Configuration summary — proposed standard settings")
     print()
     print(f"  Target:        {target_label}")
@@ -478,8 +503,12 @@ def print_standard_config_summary(config: InitConfig, target_label: str = "lates
     print(f"  Database host: {config.postgres_host}:{config.postgres_port}")
     if final:
         print(f"  Database naming: {config.naming_strategy}; prefix={config.database_prefix or '(none)'}; suffix={config.database_suffix or '(none)'}")
-        for service, database in (config.database_names or {}).items():
-            print(f"    {service}: database={database}; user={(config.database_usernames or {}).get(service, database)}")
+        databases = _database_values(config)
+        usernames = _database_usernames(config, databases)
+        for service, database in databases.items():
+            print(f"    {service}: database={database}; user={usernames[service]}")
+        if config.enable_bpmn:
+            print(f"    features: database={databases['engine']}; user={usernames['features']}")
     print(f"  Public URL:    {config.aurea_public_url}")
     print()
 
@@ -498,17 +527,18 @@ def ask_standard_init_action(prompts) -> str:
 
 def init_config_defaults(existing_values: dict[str, str]) -> InitConfig:
     base = InitConfig()
-    postgres_mode = _detect_postgres_mode(existing_values)
+    profiles = parse_compose_profiles(existing_values.get("COMPOSE_PROFILES", ""))
+    database_names = {service: _database_name_from_values(existing_values, service) or service for service in OWNED_DATABASE_SERVICES}
+    database_usernames = {service: existing_values.get(f"{service.upper()}_DATABASE_USERNAME") or database_names.get(service, service)
+                          for service in DATABASE_SERVICES}
+    naming_strategy, database_prefix, database_suffix = _database_naming(database_names, database_usernames)
+    postgres_mode = _detect_postgres_mode(existing_values, naming_strategy)
     postgres_host, postgres_port = _existing_postgres_host_port(existing_values)
-    database_prefix, database_suffix = _detect_shared_database_affixes(existing_values)
     if postgres_mode == POSTGRES_MODE_MANAGED:
         postgres_host = MANAGED_POSTGRES_HOST_DEFAULT
         postgres_port = "5432"
-    database_names = {service: _database_name_from_values(existing_values, service) or service for service in DATABASE_SERVICES}
-    database_usernames = {service: _database_username_from_values(existing_values, service) or database_names[service] for service in DATABASE_SERVICES}
     database_passwords = {service: existing_values.get(f"{service.upper()}_DATABASE_PASSWORD", "") for service in DATABASE_SERVICES if existing_values.get(f"{service.upper()}_DATABASE_PASSWORD", "")}
     database_urls = _database_urls_from_values(existing_values)
-    naming_strategy = _detect_database_naming_strategy(database_names, database_usernames)
     postgres_maintenance_url = existing_values.get("AUREA_POSTGRES_MAINTENANCE_URL", "")
     postgres_maintenance_username = existing_values.get("AUREA_POSTGRES_MAINTENANCE_USERNAME", "postgres") or "postgres"
     postgres_maintenance_password = existing_values.get("AUREA_POSTGRES_MAINTENANCE_PASSWORD", "")
@@ -530,7 +560,9 @@ def init_config_defaults(existing_values: dict[str, str]) -> InitConfig:
         keycloak_server_path=keycloak_server_path,
         keycloak_realm="aurea",
         postgres_mode=postgres_mode,
-        enable_bpmn=_compose_profiles_contain(existing_values, "bpmn") if "COMPOSE_PROFILES" in existing_values else base.enable_bpmn,
+        enable_bpmn=bpmn_enabled(existing_values) if "COMPOSE_PROFILES" in existing_values else base.enable_bpmn,
+        enable_ocr="ocr" in profiles,
+        enable_llm="llm" in profiles,
         postgres_host=postgres_host,
         postgres_port=postgres_port,
         database_prefix=database_prefix,
@@ -656,6 +688,16 @@ def render_env_with_existing_secrets(
 
     if compose_profiles:
         values["COMPOSE_PROFILES"] = compose_profiles
+    active = parse_compose_profiles(compose_profiles)
+    for profile, local in LOCAL_ENDPOINTS.items():
+        key = f"AUREA_{profile.upper()}_ENDPOINT"
+        endpoint = (existing_values or {}).get(key, "")
+        if profile in active:
+            values[key] = local
+        elif endpoint and endpoint != local:
+            values[key] = endpoint
+    if not config.enable_llm and (existing_values or {}).get("AUREA_LLM_MODEL"):
+        values["AUREA_LLM_MODEL"] = existing_values["AUREA_LLM_MODEL"]
     if config.postgres_mode == POSTGRES_MODE_MANAGED:
         values["AUREA_POSTGRESQL_ADMIN_USERNAME"] = "postgres"
         values["AUREA_POSTGRESQL_ADMIN_PASSWORD"] = generate_secret()
@@ -685,13 +727,11 @@ def render_env_with_existing_secrets(
     for name in report_export_names:
         if existing_values and name in existing_values:
             values[name] = existing_values[name]
-    # Retain obsolete entries from existing environments without consuming them.
-    legacy_features = {name: value for name, value in (existing_values or {}).items()
-                       if name in {"FEATURES_DATABASE_URL", "FEATURES_LIQUIBASE_USER", "FEATURES_LIQUIBASE_PASSWORD"}}
 
     sections = [
         ("Aurea environment", ["PROJECT_NAME", "PWA_NAME", "ENVIRONMENT", "AUREA_BOOTSTRAP_ROOT", "AUREA_PROXY_HTTP_PORT", "AUREA_PUBLIC_URL", "AUREA_MCP_ENABLED"]),
         ("Compose profiles", ["COMPOSE_PROFILES"] if compose_profiles else []),
+        ("Document recognition", [key for key in ("AUREA_OCR_ENDPOINT", "AUREA_LLM_ENDPOINT", "AUREA_LLM_MODEL") if key in values]),
         (
             "Managed PostgreSQL",
             ["AUREA_POSTGRESQL_ADMIN_USERNAME", "AUREA_POSTGRESQL_ADMIN_PASSWORD"] if config.postgres_mode == POSTGRES_MODE_MANAGED else [],
@@ -772,9 +812,6 @@ def render_env_with_existing_secrets(
     ]
 
     lines: list[str] = []
-    if legacy_features:
-        values.update(legacy_features)
-        sections.append(("Legacy Features values (unused by Compose v5 and shared provisioning)", list(legacy_features)))
     for title, names in sections:
         if not names:
             continue
@@ -832,23 +869,20 @@ def _select_and_activate_target(prompts, repo_root: Path) -> bool:
 
 
 def _database_values(config: InitConfig) -> dict[str, str]:
-    if config.naming_strategy == NAMING_CUSTOM and config.database_names:
-        return {service: config.database_names.get(service) or service for service in DATABASE_SERVICES}
-    if config.postgres_mode == POSTGRES_MODE_PREPARED and config.database_names:
-        return {service: config.database_names.get(service) or service for service in DATABASE_SERVICES}
-    return {service: f"{config.database_prefix}{service}{config.database_suffix}" for service in DATABASE_SERVICES}
+    if (config.naming_strategy == NAMING_CUSTOM or config.postgres_mode == POSTGRES_MODE_PREPARED) and config.database_names:
+        return {service: config.database_names.get(service) or service for service in OWNED_DATABASE_SERVICES}
+    return {service: f"{config.database_prefix}{service}{config.database_suffix}" for service in OWNED_DATABASE_SERVICES}
 
 
 def _database_usernames(config: InitConfig, databases: dict[str, str]) -> dict[str, str]:
     if (config.naming_strategy == NAMING_CUSTOM or config.postgres_mode == POSTGRES_MODE_PREPARED) and config.database_usernames:
-        return {service: config.database_usernames.get(service) or databases[service] for service in DATABASE_SERVICES}
-    return databases.copy()
+        return {service: config.database_usernames.get(service) or databases.get(service, service) for service in DATABASE_SERVICES}
+    return {**databases, "features": f"{config.database_prefix}features{config.database_suffix}"}
 
 
 def _database_urls(config: InitConfig, databases: dict[str, str]) -> dict[str, str]:
-    if config.postgres_mode == POSTGRES_MODE_PREPARED and config.database_urls:
-        return {service: config.database_urls.get(service) or _jdbc_url(config, databases[service]) for service in DATABASE_SERVICES}
-    return {service: _jdbc_url(config, databases[service]) for service in DATABASE_SERVICES}
+    urls = (config.database_urls or {}) if config.postgres_mode == POSTGRES_MODE_PREPARED else {}
+    return {service: urls.get(service) or _jdbc_url(config, database) for service, database in databases.items()}
 
 
 def _jdbc_url(config: InitConfig, database: str) -> str:
@@ -861,18 +895,18 @@ def _compose_profiles(config: InitConfig) -> str:
         profiles.append("database")
     if config.enable_bpmn:
         profiles.append("bpmn")
+    if config.enable_ocr:
+        profiles.append("ocr")
+    if config.enable_llm:
+        profiles.append("llm")
     return ",".join(profiles)
 
 
-def _compose_profiles_contain(values: dict[str, str], profile: str) -> bool:
-    return profile in {item.strip() for item in values.get("COMPOSE_PROFILES", "").split(",") if item.strip()}
-
-
-def _detect_postgres_mode(values: dict[str, str]) -> str:
+def _detect_postgres_mode(values: dict[str, str], naming_strategy: str) -> str:
     if not values:
         return POSTGRES_MODE_MANAGED
 
-    if _compose_profiles_contain(values, "database"):
+    if has_compose_managed_postgres(values):
         return POSTGRES_MODE_MANAGED
 
     host, _port = _existing_postgres_host_port(values)
@@ -882,9 +916,6 @@ def _detect_postgres_mode(values: dict[str, str]) -> str:
     if not _has_any_service_connection(values):
         return POSTGRES_MODE_MANAGED
 
-    database_names = {service: _database_name_from_values(values, service) for service in DATABASE_SERVICES}
-    database_usernames = {service: _database_username_from_values(values, service) for service in DATABASE_SERVICES}
-    naming_strategy = _detect_database_naming_strategy(database_names, database_usernames)
     if _looks_like_external_managed(values, naming_strategy):
         return POSTGRES_MODE_EXTERNAL
 
@@ -909,32 +940,13 @@ def _parse_jdbc_host_port(value: str) -> tuple[str, str] | None:
     return parsed.host, parsed.port
 
 
-def _detect_shared_database_affixes(values: dict[str, str]) -> tuple[str, str]:
-    names = {service: _database_name_from_values(values, service) for service in DATABASE_SERVICES}
-    usernames = {service: _database_username_from_values(values, service) for service in DATABASE_SERVICES}
-    if any(not name for name in names.values()):
-        return "", ""
-    if any(usernames[service] != names[service] for service in DATABASE_SERVICES):
-        return "", ""
-
-    affixes = [_split_database_affixes(names[service], service) for service in DATABASE_SERVICES]
-    first = affixes[0]
-    if first != ("", "") and all(affix == first for affix in affixes):
-        return first
-    return "", ""
-
-
-def _detect_database_naming_strategy(names: dict[str, str], usernames: dict[str, str]) -> str:
-    if all(names.get(service) == service and usernames.get(service) == service for service in DATABASE_SERVICES):
-        return NAMING_STANDARD
-
-    if all(names.get(service) == usernames.get(service) for service in DATABASE_SERVICES):
-        affixes = [_split_database_affixes(names.get(service, ""), service) for service in DATABASE_SERVICES]
-        first = affixes[0]
-        if first != ("", "") and all(affix == first for affix in affixes):
-            return NAMING_SCOPED
-
-    return NAMING_CUSTOM
+def _database_naming(names: dict[str, str], usernames: dict[str, str]) -> tuple[str, str, str]:
+    # Features has its own login, but no database name to infer or compare.
+    prefix, _, suffix = names["admin"].partition("admin")
+    if (all(username == f"{prefix}{service}{suffix}" for service, username in usernames.items())
+            and all(usernames[service] == name for service, name in names.items())):
+        return (NAMING_SCOPED if prefix or suffix else NAMING_STANDARD), prefix, suffix
+    return NAMING_CUSTOM, "", ""
 
 
 def _database_name_from_values(values: dict[str, str], service: str) -> str:
@@ -948,18 +960,12 @@ def _database_name_from_values(values: dict[str, str], service: str) -> str:
         return ""
 
 
-def _database_username_from_values(values: dict[str, str], service: str) -> str:
-    return values.get(f"{service.upper()}_DATABASE_USERNAME", "")
-
-
 def _database_urls_from_values(values: dict[str, str]) -> dict[str, str]:
     urls: dict[str, str] = {}
     if values.get("KEYCLOAK_DATABASE_HOST") and values.get("KEYCLOAK_DATABASE_NAME"):
         port = values.get("KEYCLOAK_DATABASE_PORT", "5432") or "5432"
         urls["keycloak"] = f"jdbc:postgresql://{values['KEYCLOAK_DATABASE_HOST']}:{port}/{values['KEYCLOAK_DATABASE_NAME']}"
-    for service in DATABASE_SERVICES:
-        if service == "keycloak":
-            continue
+    for service in JDBC_URL_SERVICES:
         url = values.get(f"{service.upper()}_DATABASE_URL", "")
         if url:
             urls[service] = url
@@ -971,7 +977,7 @@ def _has_complete_maintenance_connection(values: dict[str, str]) -> bool:
 
 
 def _has_any_service_connection(values: dict[str, str]) -> bool:
-    return bool(values.get("KEYCLOAK_DATABASE_HOST") or any(values.get(f"{service.upper()}_DATABASE_URL") for service in DATABASE_SERVICES if service != "keycloak"))
+    return bool(values.get("KEYCLOAK_DATABASE_HOST") or any(values.get(f"{service.upper()}_DATABASE_URL") for service in JDBC_URL_SERVICES))
 
 
 def _looks_like_external_managed(values: dict[str, str], naming_strategy: str) -> bool:
@@ -991,15 +997,6 @@ def _looks_like_external_managed(values: dict[str, str], naming_strategy: str) -
         if parsed.host != maintenance.host or parsed.port != maintenance.port:
             return False
     return True
-
-
-def _split_database_affixes(name: str, service: str) -> tuple[str, str]:
-    marker = name.find(service)
-    if marker < 0:
-        return "", ""
-    prefix = name[:marker]
-    suffix = name[marker + len(service) :]
-    return prefix, suffix
 
 
 def _format_env_value(value: str) -> str:
@@ -1070,7 +1067,6 @@ def _ask_custom_database_names(prompts, defaults: InitConfig) -> tuple[dict[str,
     defaults_usernames = defaults.database_usernames or {}
     for service in DATABASE_SERVICES:
         if service == "features":
-            names[service] = names["engine"]
             usernames[service] = _ask(prompts, "features database username", defaults_usernames.get(service, service))
             continue
         database = _ask(prompts, f"{service} database name", defaults_names.get(service, service))
@@ -1088,14 +1084,13 @@ def _ask_prepared_database_connections(prompts, defaults: InitConfig) -> tuple[d
     default_urls = defaults.database_urls or {}
     default_usernames = defaults.database_usernames or {}
     for service in DATABASE_SERVICES:
-        default_url = default_urls.get(service, f"jdbc:postgresql://db.example.org:5432/{service}")
-        url = urls["engine"] if service == "features" else _ask_jdbc_url(prompts, f"{service} JDBC URL", default_url)
-        parsed = parse_jdbc_postgres_url(url)
-        username_default = default_usernames.get(service) if default_usernames.get(service) not in {None, service} else ("features" if service == "features" else parsed.database)
+        if service != "features":
+            default_url = default_urls.get(service, f"jdbc:postgresql://db.example.org:5432/{service}")
+            urls[service] = _ask_jdbc_url(prompts, f"{service} JDBC URL", default_url)
+            names[service] = parse_jdbc_postgres_url(urls[service]).database
+        username_default = default_usernames.get(service) if default_usernames.get(service) not in {None, service} else names.get(service, service)
         username = _ask(prompts, f"{service} database username", username_default)
         password, _explicit = _ask_secret(prompts, f"{service} database password")
-        urls[service] = url
-        names[service] = parsed.database
         usernames[service] = username
         passwords[service] = password
     return urls, names, usernames, passwords

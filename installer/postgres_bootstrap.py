@@ -25,14 +25,16 @@ from .postgres_config import (
     PostgresPlan,
     RLS_DATABASE_SERVICES,
     admin_connection_from_env,
+    bpmn_enabled,
     build_postgres_plan,
+    database_url_variable,
     parse_compose_profiles,
     parse_jdbc_postgres_url,
 )
 from .process import REPO_ROOT
 from .redaction import redact
 from .secrets import generate_secret
-from .targets import read_active_target, shared_features_target
+from .targets import BUNDLE_SERVICES, read_active_target
 
 
 ADMIN_PASSWORD_FALLBACK = "aurea_postgresql_password_not_set"
@@ -51,7 +53,6 @@ ENGINE_MESSAGE_QUEUE_CONFIG_QUERY = (
     "select coalesce(json_agg(data::text), '[]'::json)::text "
     "from t_config_core where code = 'MESSAGE_QUEUE' and name is null and version = 0"
 )
-INSTALL_POSTGRES_SERVICES = DATABASE_SERVICES
 VALID_IDENTIFIER = re.compile(r"^[A-Za-z0-9_-]+$")
 MIN_POSTGRES_VERSION_NUM = 160000
 KEYCLOAK_FDW_READY_SQL = """
@@ -191,10 +192,6 @@ FEATURES_FUNCTIONS = (
 FEATURES_TABLES = ("aurea.outbox_event", "aurea.outbox_organization")
 
 
-def features_enabled(values: dict[str, str]) -> bool:
-    return "bpmn" in parse_compose_profiles(values.get("COMPOSE_PROFILES", ""))
-
-
 def validate_project_migration_username(username: str, values: dict[str, str]) -> None:
     _validate_identifier(username, "project migration username")
     if len(username.encode("utf-8")) > 63 or username.startswith("pg_") or username in {
@@ -247,7 +244,7 @@ COMMIT;
 
 
 def render_features_account_sql(values: dict[str, str], services: list[str] | None = None) -> str:
-    if not features_enabled(values) or (services is not None and "features" not in services):
+    if not bpmn_enabled(values) or (services is not None and "features" not in services):
         return ""
     username = _required(values, "FEATURES_DATABASE_USERNAME")
     _validate_identifier(username, "Features database username")
@@ -430,13 +427,10 @@ def normalize_engine_public_schema(repo_root: Path, maintenance: PostgresConnect
 def run_features_access_bootstrap(repo_root: Path = REPO_ROOT) -> int:
     try:
         values = parse_env_file(repo_root / ".env")
-        target = read_active_target(repo_root)
-        if not features_enabled(values):
+        if not bpmn_enabled(values):
             return 0
-        if target is None:
+        if read_active_target(repo_root) is None:
             raise BootstrapError("Select an active target before provisioning Features grants.")
-        if not shared_features_target(repo_root):
-            return 0
         connection = engine_connection_from_env(values)
         username = _required(values, "FEATURES_DATABASE_USERNAME")
         if username in {values.get("ENGINE_DATABASE_USERNAME"), values.get("ENGINE_RUNTIME_DATABASE_USERNAME")}:
@@ -478,8 +472,10 @@ def run_project_migration_provisioning(repo_root: Path, *, render_only: bool = F
         return 1
     try:
         values = parse_env_file(env_path)
-        if not shared_features_target(repo_root) or not features_enabled(values):
-            raise BootstrapError("Project migration provisioning requires Compose v5 with the BPMN profile.")
+        if read_active_target(repo_root) is None:
+            raise BootstrapError("Select an active target before provisioning the project migration login.")
+        if not bpmn_enabled(values):
+            raise BootstrapError("Project migration provisioning requires the BPMN profile.")
         ensure_project_migration_env_values(env_path, values)
         if render_only:
             print(render_project_migration_provisioning_sql(values), end="")
@@ -507,19 +503,13 @@ def run_db_bootstrap(repo_root: Path = REPO_ROOT, services: list[str] | None = N
         return 1
 
     env_values = parse_env_file(env_path)
-    services = services or INSTALL_POSTGRES_SERVICES
+    services = services or DATABASE_SERVICES
     try:
-        if "engine" in services and "bpmn" in parse_compose_profiles(env_values.get("COMPOSE_PROFILES", "")):
-            changed = ensure_engine_runtime_env_values(env_path, env_values)
-            if changed:
-                env_values = parse_env_file(env_path)
-        changed = ensure_rls_liquibase_env_values(env_path, env_values)
-        if changed:
-            env_values = parse_env_file(env_path)
-        project_migrations = "engine" in services and shared_features_target(repo_root) and features_enabled(env_values)
+        project_migrations = "engine" in services and bpmn_enabled(env_values)
+        ensure_rls_liquibase_env_values(env_path, env_values)
         if project_migrations:
             ensure_project_migration_env_values(env_path, env_values)
-        plan = build_postgres_plan(env_values, services=services, repo_root=repo_root)
+        plan = build_postgres_plan(env_values, services=services)
         admin_connection = plan.admin_connection
         if admin_connection is None:
             print("PostgreSQL maintenance connection is not configured; database bootstrap cannot run.")
@@ -555,7 +545,7 @@ def run_db_bootstrap(repo_root: Path = REPO_ROOT, services: list[str] | None = N
         report_step_message("Reading database map from .env...")
         specs = database_specs_from_env(env_values, services=services)
         report_step_message("Rendering PostgreSQL bootstrap SQL...")
-        sql = render_bootstrap_sql(specs) + (render_features_account_sql(env_values, services) if shared_features_target(repo_root) else "")
+        sql = render_bootstrap_sql(specs) + render_features_account_sql(env_values, services)
         report_step_message("Creating databases and roles...")
         _run_psql(repo_root, admin_connection, sql)
         if project_migrations:
@@ -595,7 +585,7 @@ def render_engine_rls_provisioning_sql(env_values: dict[str, str]) -> str:
         + "\n"
         + render_application_object_owner_sql(spec.username, schemas=("public", "runtime"))
         + "\n"
-        + render_engine_runtime_public_schema_grants_sql(spec.username, spec.runtime_username or "")
+        + render_runtime_public_schema_grants_sql(spec.username, spec.runtime_username or "")
         + "\n"
         + render_engine_runtime_schema_grants_sql(spec.username, spec.runtime_username or "")
         + "\n"
@@ -648,9 +638,8 @@ def run_render_rls_provisioning_sql(repo_root: Path = REPO_ROOT) -> int:
             ),
             end="",
         )
-        if shared_features_target(repo_root):
+        if bpmn_enabled(env_values):
             print(render_features_account_sql(env_values), end="")
-        if shared_features_target(repo_root) and features_enabled(env_values):
             print(f"\\connect {_sql_identifier(database_name_from_jdbc_url(_required(env_values, 'ENGINE_DATABASE_URL')))}")
             print(render_engine_public_schema_sql(env_values), end="")
             ensure_project_migration_env_values(env_path, env_values)
@@ -675,9 +664,12 @@ def run_render_database_provisioning_sql(service: str = "features", repo_root: P
 
     env_values = parse_env_file(env_path)
     try:
-        specs = database_specs_from_env(env_values, services=[service], include_keycloak=service == "keycloak")
-        sql = render_features_account_sql(env_values, [service]) if service == "features" and shared_features_target(repo_root) else render_bootstrap_sql(specs)
-        if service == "engine" and shared_features_target(repo_root) and features_enabled(env_values):
+        if service == "features":
+            sql = render_features_account_sql(env_values)
+        else:
+            specs = database_specs_from_env(env_values, services=[service], include_keycloak=service == "keycloak")
+            sql = render_bootstrap_sql(specs)
+        if service == "engine" and bpmn_enabled(env_values):
             ensure_project_migration_env_values(env_path, env_values)
             sql += render_project_migration_provisioning_sql(env_values)
         print(sql, end="")
@@ -704,7 +696,7 @@ def run_verify_rls_roles(repo_root: Path = REPO_ROOT) -> int:
             print("Run aurea db render-rls-provisioning-sql to generate missing .env values and DBA SQL.")
             return 1
 
-        plan = build_postgres_plan(env_values, repo_root=repo_root)
+        plan = build_postgres_plan(env_values)
         connections = {service.service: service.connection for service in plan.service_connections}
         all_ready = True
         for spec in specs:
@@ -741,7 +733,7 @@ def run_verify_rls_roles(repo_root: Path = REPO_ROOT) -> int:
                 print(f"  liquibase role {spec.liquibase_username} is missing or does not have BYPASSRLS")
             if not owner_ready:
                 print(f"  database {spec.database} is not owned by {spec.liquibase_username}")
-        if shared_features_target(repo_root) and features_enabled(env_values):
+        if "features" in connections:
             membership = run_psql(repo_root, connections["features"], ["-tAc", render_features_read_role_check_sql(env_values)], input_text="")
             if membership.returncode or membership.stdout.strip() != "t":
                 print("[FAIL] Features pg_read_all_data inheritance is missing or unverifiable; run aurea db grant-features (maintenance/DBA required).")
@@ -766,7 +758,7 @@ def run_verify_rls_roles(repo_root: Path = REPO_ROOT) -> int:
 
 def ensure_rls_liquibase_env_values(env_path: Path, env_values: dict[str, str]) -> bool:
     changed = False
-    if "bpmn" in parse_compose_profiles(env_values.get("COMPOSE_PROFILES", "")):
+    if bpmn_enabled(env_values):
         changed = ensure_engine_runtime_env_values(env_path, env_values)
     for service in RLS_DATABASE_SERVICES:
         prefix = service.upper()
@@ -796,7 +788,7 @@ def validate_existing_postgres_connections(repo_root: Path, plan: PostgresPlan) 
                     print(_redact(details, connection.password))
                 return 1
             _check_postgres_version(repo_root, connection)
-            if service.service == "features" and shared_features_target(repo_root):
+            if service.service == "features":
                 values = parse_env_file(repo_root / ".env")
                 result = run_psql(repo_root, connection, ["-tAc", render_features_read_role_check_sql(values)], input_text="")
                 if result.returncode or result.stdout.strip() != "t":
@@ -847,11 +839,11 @@ def run_db_configure_fdw(repo_root: Path = REPO_ROOT, services: list[str] | None
         return 1
 
     env_values = parse_env_file(env_path)
-    services = services or INSTALL_POSTGRES_SERVICES
+    services = services or DATABASE_SERVICES
     print("Configuring Keycloak FDW...")
 
     try:
-        plan = build_postgres_plan(env_values, services=services, repo_root=repo_root)
+        plan = build_postgres_plan(env_values, services=services)
         admin_connection = plan.admin_connection
         if admin_connection is None:
             print("Keycloak FDW cannot be configured automatically because PostgreSQL maintenance credentials are not configured.")
@@ -928,8 +920,7 @@ def run_engine_function_access_bootstrap(repo_root: Path = REPO_ROOT) -> int:
         return 1
 
     env_values = parse_env_file(env_path)
-    profiles = parse_compose_profiles(env_values.get("COMPOSE_PROFILES", ""))
-    if "bpmn" not in profiles:
+    if not bpmn_enabled(env_values):
         print("BPMN profile is not active; skipping Engine function access bootstrap.")
         return 0
     try:
@@ -994,11 +985,21 @@ ALTER DEFAULT PRIVILEGES FOR ROLE {liquibase_ident} IN SCHEMA runtime GRANT USAG
 """
 
 
-def render_engine_runtime_public_schema_grants_sql(liquibase_username: str, runtime_username: str) -> str:
+def render_runtime_public_schema_grants_sql(liquibase_username: str, runtime_username: str, *, read_liquibase: bool = True) -> str:
     liquibase_ident = _sql_identifier(liquibase_username)
     runtime_ident = _sql_identifier(runtime_username)
+    revoke = "INSERT, UPDATE, DELETE" if read_liquibase else "ALL"
     return f"""GRANT USAGE ON SCHEMA public TO {runtime_ident};
-GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {runtime_ident};
+DO $$
+BEGIN
+  GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {runtime_ident};
+  IF to_regclass('public.databasechangelog') IS NOT NULL THEN
+    REVOKE {revoke} ON public.databasechangelog FROM {runtime_ident};
+  END IF;
+  IF to_regclass('public.databasechangeloglock') IS NOT NULL THEN
+    REVOKE {revoke} ON public.databasechangeloglock FROM {runtime_ident};
+  END IF;
+END $$;
 GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA public TO {runtime_ident};
 ALTER DEFAULT PRIVILEGES FOR ROLE {liquibase_ident} IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {runtime_ident};
 ALTER DEFAULT PRIVILEGES FOR ROLE {liquibase_ident} IN SCHEMA public GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO {runtime_ident};
@@ -1091,15 +1092,35 @@ def render_engine_rls_database_schema_preflight_predicate_sql() -> str:
     AND EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'runtime')"""
 
 
+def _engine_runtime_grants_predicate_sql(runtime_username: str, schema: str) -> str:
+    role = _sql_literal(runtime_username)
+    namespace = _sql_literal(schema)
+    # PostgreSQL treats comma-separated privileges as alternatives.
+    return f"""has_schema_privilege({role}, {namespace}, 'USAGE')
+    AND NOT EXISTS (
+      SELECT 1 FROM pg_class relation JOIN pg_namespace n ON n.oid = relation.relnamespace
+      WHERE n.nspname = {namespace}
+        AND NOT (n.nspname = 'public' AND relation.relname IN ('databasechangelog', 'databasechangeloglock'))
+        AND CASE WHEN relation.relkind IN ('r', 'p', 'v', 'm') THEN NOT (
+          has_table_privilege({role}, relation.oid, 'SELECT')
+          AND has_table_privilege({role}, relation.oid, 'INSERT')
+          AND has_table_privilege({role}, relation.oid, 'UPDATE')
+          AND has_table_privilege({role}, relation.oid, 'DELETE'))
+        WHEN relation.relkind = 'S' THEN NOT (
+          has_sequence_privilege({role}, relation.oid, 'USAGE')
+          AND has_sequence_privilege({role}, relation.oid, 'SELECT')
+          AND has_sequence_privilege({role}, relation.oid, 'UPDATE'))
+        ELSE false END
+    )"""
+
+
 def render_engine_rls_preflight_predicates_sql(runtime_username: str) -> str:
     runtime_literal = _sql_literal(runtime_username)
     return f"""({render_engine_rls_database_metadata_preflight_predicate_sql()}),
   ({render_engine_rls_database_schema_preflight_predicate_sql()}),
   EXISTS (SELECT 1 FROM pg_roles WHERE rolname = {runtime_literal} AND rolcanlogin AND NOT rolbypassrls AND NOT rolsuper AND NOT rolcreatedb AND NOT rolcreaterole AND NOT rolreplication),
-  has_schema_privilege({runtime_literal}, 'public', 'USAGE')
-    AND NOT EXISTS (SELECT 1 FROM pg_class relation JOIN pg_namespace schema ON schema.oid = relation.relnamespace WHERE schema.nspname = 'public' AND CASE WHEN relation.relkind IN ('r', 'p', 'v', 'm') THEN NOT has_table_privilege({runtime_literal}, relation.oid, 'SELECT, INSERT, UPDATE, DELETE') WHEN relation.relkind = 'S' THEN NOT has_sequence_privilege({runtime_literal}, relation.oid, 'USAGE, SELECT, UPDATE') ELSE false END),
-  has_schema_privilege({runtime_literal}, 'runtime', 'USAGE')
-    AND NOT EXISTS (SELECT 1 FROM pg_class relation JOIN pg_namespace schema ON schema.oid = relation.relnamespace WHERE schema.nspname = 'runtime' AND CASE WHEN relation.relkind IN ('r', 'p', 'v', 'm') THEN NOT has_table_privilege({runtime_literal}, relation.oid, 'SELECT, INSERT, UPDATE, DELETE') WHEN relation.relkind = 'S' THEN NOT has_sequence_privilege({runtime_literal}, relation.oid, 'USAGE, SELECT, UPDATE') ELSE false END)"""
+  {_engine_runtime_grants_predicate_sql(runtime_username, 'public')},
+  {_engine_runtime_grants_predicate_sql(runtime_username, 'runtime')}"""
 
 
 def _verify_engine_rls_database_preflight(repo_root: Path, connection: PostgresConnection) -> None:
@@ -1139,7 +1160,7 @@ def _verify_engine_rls_preflight(repo_root: Path, connection: PostgresConnection
 
 
 def run_installation_migrations_barrier(repo_root: Path = REPO_ROOT) -> int:
-    """Wait until every database used by the active installation finished Liquibase."""
+    """Wait for Liquibase and remove runtime writes inherited by its new tables."""
     env_path = repo_root / ".env"
     if not env_path.exists():
         print("Error: .env was not found.")
@@ -1150,8 +1171,8 @@ def run_installation_migrations_barrier(repo_root: Path = REPO_ROOT) -> int:
         env_values = parse_env_file(env_path)
         profiles = parse_compose_profiles(env_values.get("COMPOSE_PROFILES", ""))
         target = read_active_target(repo_root)
-        if target is None:
-            raise BootstrapError("Select an active target before starting installation migrations.")
+        if target is None or not target.can_deploy:
+            raise BootstrapError("Select a deployable target before starting installation migrations.")
 
         services = ["admin", "dashboards"]
         if "bpmn" in profiles or "*" in profiles:
@@ -1160,10 +1181,16 @@ def run_installation_migrations_barrier(repo_root: Path = REPO_ROOT) -> int:
         for service in services:
             if service == "engine":
                 connection = engine_connection_from_env(env_values)
+                runtime = env_values.get("ENGINE_RUNTIME_DATABASE_USERNAME")
             else:
                 connection = application_liquibase_connection_from_env(env_values, service.upper())
+                runtime = env_values[f"{service.upper()}_DATABASE_USERNAME"]
             report_step_message(f"Waiting for {service} Liquibase migrations...")
-            wait_for_liquibase_idle(repo_root, connection, f"aurea-{service}", service.title())
+            name = BUNDLE_SERVICES[target.bundle].get(service, f"aurea-{service}")
+            wait_for_liquibase_idle(repo_root, connection, name, service.title())
+            if runtime and runtime != connection.username:
+                _run_psql(repo_root, connection, "REVOKE INSERT, UPDATE, DELETE ON public.databasechangelog, "
+                          f"public.databasechangeloglock FROM {_sql_identifier(runtime)};")
     except (BootstrapError, PostgresConfigError) as exc:
         print(f"Error: {exc}")
         return 1
@@ -1367,8 +1394,7 @@ def run_dashboards_tasks_application_bootstrap(repo_root: Path = REPO_ROOT) -> i
         return 1
 
     env_values = parse_env_file(env_path)
-    profiles = parse_compose_profiles(env_values.get("COMPOSE_PROFILES", ""))
-    if "bpmn" not in profiles:
+    if not bpmn_enabled(env_values):
         print("BPMN profile is not active; skipping Dashboards aurea-tasks application bootstrap.")
         return 0
 
@@ -1388,11 +1414,6 @@ def run_dashboards_tasks_application_bootstrap(repo_root: Path = REPO_ROOT) -> i
 
 
 def run_dashboards_features_application_bootstrap(repo_root: Path = REPO_ROOT) -> int:
-    target = read_active_target(repo_root)
-    if target is None or not shared_features_target(repo_root):
-        print("Features is disabled for this target; skipping Dashboards aurea-features application bootstrap.")
-        return 0
-
     env_path = repo_root / ".env"
     if not env_path.exists():
         print("Error: .env was not found.")
@@ -1401,7 +1422,7 @@ def run_dashboards_features_application_bootstrap(repo_root: Path = REPO_ROOT) -
 
     try:
         env_values = parse_env_file(env_path)
-        if not features_enabled(env_values):
+        if not bpmn_enabled(env_values):
             print("BPMN profile is not active; skipping Features registration.")
             return 0
         connection = dashboards_connection_from_env(env_values)
@@ -1426,7 +1447,7 @@ def database_name_from_jdbc_url(value: str) -> str:
 
 
 def application_connection_from_env(env_values: dict[str, str], prefix: str) -> PostgresConnection:
-    parsed = _parse_jdbc_url(_required(env_values, "ENGINE_DATABASE_URL" if prefix == "FEATURES" else f"{prefix}_DATABASE_URL"))
+    parsed = _parse_jdbc_url(_required(env_values, database_url_variable(prefix)))
     username = _required(env_values, f"{prefix}_DATABASE_USERNAME")
     password = _required(env_values, f"{prefix}_DATABASE_PASSWORD")
     _validate_identifier(parsed.database, "database name")
@@ -1475,10 +1496,10 @@ def database_specs_from_env(
         )
 
     selected_services = services or DATABASE_SERVICES
-    for prefix in [service.upper() for service in selected_services if service != "keycloak"]:
-        if prefix == "FEATURES":
+    for service in selected_services:
+        if service in {"keycloak", "features"}:
             continue
-        service = prefix.lower()
+        prefix = service.upper()
         specs.append(
             DatabaseSpec(
                 database=database_name_from_jdbc_url(_required(env_values, f"{prefix}_DATABASE_URL")),
@@ -1506,27 +1527,6 @@ def database_specs_from_env(
             if spec.runtime_username == spec.username:
                 raise BootstrapError("Engine runtime and owner database users must be different.")
 
-    return specs
-
-
-def database_specs_from_plan(plan: PostgresPlan) -> list[DatabaseSpec]:
-    specs = [
-        DatabaseSpec(
-            database=service.connection.database,
-            username=service.connection.username,
-            password=service.connection.password,
-            service=service.service,
-        )
-        for service in plan.service_connections
-        if service.service != "features"
-    ]
-    for spec in specs:
-        _validate_identifier(spec.database, "database name")
-        _validate_identifier(spec.username, "database username")
-        if bool(spec.liquibase_username) != bool(spec.liquibase_password):
-            raise BootstrapError(f"Incomplete Liquibase database credentials for {spec.service or spec.database}.")
-        if spec.liquibase_username:
-            _validate_identifier(spec.liquibase_username, "database username")
     return specs
 
 
@@ -1707,15 +1707,8 @@ def render_bootstrap_sql(specs: list[DatabaseSpec]) -> str:
                 f"\\connect {database_ident}",
                 f"REASSIGN OWNED BY {role_ident} TO {liquibase_ident};",
                 render_application_object_owner_sql(spec.liquibase_username or "", schemas=("public", "runtime")),
+                render_runtime_public_schema_grants_sql(spec.liquibase_username or "", spec.username),
             ])
-            if spec.service != "features":
-                statements.extend([
-                    f"GRANT USAGE ON SCHEMA public TO {role_ident};",
-                    f"GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {role_ident};",
-                    f"GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA public TO {role_ident};",
-                    f"ALTER DEFAULT PRIVILEGES FOR ROLE {liquibase_ident} IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {role_ident};",
-                    f"ALTER DEFAULT PRIVILEGES FOR ROLE {liquibase_ident} IN SCHEMA public GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO {role_ident};",
-                ])
         else:
             statements.extend(
                 [
@@ -1729,11 +1722,7 @@ def render_bootstrap_sql(specs: list[DatabaseSpec]) -> str:
                 [
                     f"GRANT CONNECT, TEMPORARY ON DATABASE {database_ident} TO {runtime_ident};",
                     f"\\connect {database_ident}",
-                    f"GRANT USAGE ON SCHEMA public TO {runtime_ident};",
-                    f"GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {runtime_ident};",
-                    f"GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA public TO {runtime_ident};",
-                    f"ALTER DEFAULT PRIVILEGES FOR ROLE {role_ident} IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {runtime_ident};",
-                    f"ALTER DEFAULT PRIVILEGES FOR ROLE {role_ident} IN SCHEMA public GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO {runtime_ident};",
+                    render_runtime_public_schema_grants_sql(spec.username, spec.runtime_username or ""),
                 ]
             )
         if spec.service == "modeler":
@@ -1810,15 +1799,8 @@ def render_rls_provisioning_sql(
             f"REASSIGN OWNED BY {role_ident} TO {liquibase_ident};",
             render_application_schema_owner_sql(spec.liquibase_username or "", schemas=("public", "runtime", "keycloak")),
             render_application_object_owner_sql(spec.liquibase_username or "", schemas=("public", "runtime", "keycloak")),
+            render_runtime_public_schema_grants_sql(spec.liquibase_username or "", spec.username),
         ])
-        if spec.service != "features":
-            statements.extend([
-                f"GRANT USAGE ON SCHEMA public TO {role_ident};",
-                f"GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {role_ident};",
-                f"GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA public TO {role_ident};",
-                f"ALTER DEFAULT PRIVILEGES FOR ROLE {liquibase_ident} IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {role_ident};",
-                f"ALTER DEFAULT PRIVILEGES FOR ROLE {liquibase_ident} IN SCHEMA public GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO {role_ident};",
-            ])
         statements.append("")
         if spec.service == "modeler":
             statements.insert(-1, render_modeler_large_object_grants_sql(spec.username))

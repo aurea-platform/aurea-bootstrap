@@ -18,6 +18,8 @@ IMPORT FOREIGN SCHEMA public LIMIT TO (
     credential,
     event_entity,
     user_manager_organization_view,
+    org_profile_attribute,
+    org_protected_attribute,
     group_attribute,
     group_role_mapping,
     keycloak_group,
